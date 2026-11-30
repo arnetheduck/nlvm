@@ -1,7 +1,7 @@
 [submodule "lib/nim"]
 	path = lib/nim
 	url = https://github.com/arnetheduck/Nim.git
-	branch = nlvm
+	branch = nlvm-2.2.14
 [submodule "llvm/llvm-project"]
 	path = llvm/llvm-project
 	url = https://github.com/arnetheduck/llvm-nlvm.git
