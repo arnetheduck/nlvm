@@ -37,8 +37,6 @@ tests/ccgbugs/tmissingvolatile.nim c # Unclassified / reCodeNotFound
 tests/ccgbugs/tnoalias.nim c # Unclassified / reCodeNotFound
 tests/ccgbugs/tprogmem.nim c # Unclassified / reCodeNotFound
 tests/ccgbugs/tunsafeaddr.nim c # Pragmas/{.emit.} / reNimcCrash
-tests/closure/t26291.nim c --mm:orc # Assertion / reExitcodesDiffer
-tests/closure/t26291.nim c --mm:refc # Assertion / reExitcodesDiffer
 tests/closure/ttimeinfo.nim c # Compiler/internal / reNimcCrash
 tests/codegen/titaniummangle.nim c --debugger:native --mangle:cpp # Unclassified / reCodeNotFound
 tests/codegen/titaniummangle.nim c --debugger:native # Unclassified / reCodeNotFound
@@ -84,8 +82,6 @@ tests/exception/t18620.nim c --gc:arc # Assertion / reExitcodesDiffer
 tests/exception/t18620.nim c --gc:refc # Assertion / reExitcodesDiffer
 tests/exception/t21261.nim c # Compiler/error / reOutputsDiffer
 tests/exception/t22469.nim c # Compiler/error / reOutputsDiffer
-tests/exception/t25037.nim c --mm:arc # Assertion / reExitcodesDiffer
-tests/exception/t25037.nim c --mm:orc # Assertion / reExitcodesDiffer
 tests/exception/t26189.nim c # Compiler/error / reOutputsDiffer
 tests/exception/tunhandledexc.nim c # Compiler/error / reOutputsDiffer
 tests/float/tfloat3.nim c # Pragmas/{.emit.} / reNimcCrash
@@ -126,7 +122,6 @@ tests/newconfig/tfoo.nim c # Unclassified / reExeNotFound
 tests/nimdoc/t15916.nim c # Compiler/error / reNimcCrash
 tests/nimdoc/t17615.nim c # Unclassified / reMsgsDiffer
 tests/nimdoc/trunnableexamples.nim c # Compiler/error / reNimcCrash
-tests/objects/t26225.nim c # Compiler/internal / reNimcCrash
 tests/osproc/treadlines.nim c # LLVM IR / reOutputsDiffer
 tests/overflow/toverflow.nim c --overflowChecks:off # Assertion / reExitcodesDiffer
 tests/overflow/toverflow_reorder.nim c # Assertion / reExitcodesDiffer
@@ -140,16 +135,11 @@ tests/stdlib/talpineabi.nim c --mm:orc -d:checkAbi # Linker / reNimcCrash
 tests/stdlib/talpineabi.nim c --mm:orc # Linker / reNimcCrash
 tests/stdlib/talpineabi.nim c --mm:refc -d:checkAbi # Linker / reNimcCrash
 tests/stdlib/talpineabi.nim c --mm:refc # Linker / reNimcCrash
-tests/stdlib/tmath.nim c # Assertion / reExitcodesDiffer
-tests/stdlib/tmath.nim c -d:danger # Assertion / reExitcodesDiffer
-tests/stdlib/tmath.nim c --mm:refc # Assertion / reExitcodesDiffer
 tests/stdlib/tmisc_issues.nim c --mm:refc # Assertion / reExitcodesDiffer
 tests/stdlib/tosproc.nim c --mm:orc # Assertion / reExitcodesDiffer
 tests/stdlib/tosproc.nim c --mm:refc # Assertion / reExitcodesDiffer
 tests/stdlib/tposixscalars.nim c --mm:orc # Pragmas/{.emit.} / reNimcCrash
 tests/stdlib/tposixscalars.nim c --mm:refc # Pragmas/{.emit.} / reNimcCrash
-tests/stdlib/trationals.nim c --mm:orc # Compiler/error / reNimcCrash
-tests/stdlib/trationals.nim c --mm:refc # Compiler/error / reNimcCrash
 tests/stdlib/tssl.nim c --mm:orc # Compiler/error / reExitcodesDiffer
 tests/stdlib/tssl.nim c --mm:refc # Compiler/error / reExitcodesDiffer
 tests/stdlib/tstackframes.nim c # Pragmas/{.emit.} / reExitcodesDiffer
@@ -165,8 +155,6 @@ tests/system/tdeepcopy_nocopy.nim c --mm:orc --deepcopy:on # Unclassified / reMs
 tests/system/tdeepcopy_nocopy.nim c --mm:refc # Unclassified / reMsgsDiffer | reExitcodesDiffer
 tests/system/tgogc.nim c # LLVM IR / reNimcCrash
 tests/system/tnim_stacktrace_override.nim c # Compiler/error / reOutputsDiffer
-tests/system/tsysatomics.nim c --threads:on --mm:orc # Linker / reNimcCrash
-tests/system/tsysatomics.nim c --threads:on --mm:refc # Linker / reNimcCrash
 tests/template/tcallsitelineinfo2.nim c # Compiler/error / reOutputsDiffer
 tests/template/tcallsitelineinfo.nim c # Compiler/error / reOutputsDiffer
 tests/template/tidentconcatenations.nim c # Pragmas/{.emit.} / reNimcCrash
