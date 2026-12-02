@@ -237,9 +237,6 @@ proc mainCommand*(graph: ModuleGraph) =
   # No support! but it might work anyway :)
   conf.globalOptions.excl optTlsEmulation
 
-  # lib/pure/bitops.num
-  defineSymbol(conf.symbols, "noIntrinsicsBitOpts")
-
   case conf.cmd
   # Take over the default compile command
   of cmdCompileToC, cmdCompileToCpp:

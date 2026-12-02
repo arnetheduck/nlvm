@@ -387,7 +387,12 @@ proc nlvmGetCurrentExceptionMsg(): string {.compilerproc.} =
   if e != nil: e.msg else: ""
 
 proc nlvmPushCurrentException(e: sink(ref Exception)) {.compilerRtl, inl.} =
-  e.up = nlvmGetCurrentException()
+  # `up` is already set when the exception was raised inside a handler we're
+  # in (see `nlvmBeginCatch`), so don't clobber it - by the time the closure
+  # iterator transform calls this, the current exception has already been
+  # popped and `nlvmGetCurrentException` would return nil (#26291).
+  if e.up.isNil:
+    e.up = nlvmGetCurrentException()
   nlvmSetClosureException(e)
 
 proc nlvmPopCurrentException() {.compilerRtl, inl.} =
@@ -395,13 +400,21 @@ proc nlvmPopCurrentException() {.compilerRtl, inl.} =
 
 proc nlvmBeginCatch(unwindArg: pointer) {.compilerproc.} =
   dprintf("begin catch %p\n", unwindArg)
-  ehGlobals.closureException = nil # Just in case, see workaround notes
 
   let unwindException = cast[ptr UnwindException](unwindArg)
 
   if unwindException[].isNative():
     let exceptionHeader = unwindException.toNlvmException()
     dprintf("begin native %d\n", cint(exceptionHeader.handlerCount))
+    # Link the caught exception to the exception being handled (the closure
+    # exception) so that `pushCurrentException`/`popCurrentException` in the
+    # closure iterator transform see the right `up` (#26291). It must be done
+    # before the workaround below nils out the closure exception.
+    if not exceptionHeader.nimException.isNil and
+        exceptionHeader.nimException.up.isNil and
+        not ehGlobals.closureException.isNil:
+      exceptionHeader.nimException.up = ehGlobals.closureException
+    ehGlobals.closureException = nil # Just in case, see workaround notes
     exceptionHeader.handlerCount =
       if exceptionHeader.handlerCount < 0:
         -exceptionHeader.handlerCount +% 1
@@ -412,6 +425,7 @@ proc nlvmBeginCatch(unwindArg: pointer) {.compilerproc.} =
       exceptionHeader.nextException = ehGlobals.caughtExceptions
       ehGlobals.caughtExceptions = unwindException
   else:
+    ehGlobals.closureException = nil # Just in case, see workaround notes
     if not ehGlobals.caughtExceptions.isNil():
       c_fprintf(cstderr, "Error: trying to catch nested foreign exception\n")
       c_abort()
