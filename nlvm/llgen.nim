@@ -4869,6 +4869,14 @@ proc addNimFunction(g: LLGen, sym: PSym): llvm.ValueRef =
     template allocsize(size: uint32): uint64 =
       allocsize(size, not 0'u32)
 
+    # `allocsize` promises a block of exactly the given size that starts at the
+    # returned pointer - accessing memory outside of it, before or after, via
+    # that pointer is undefined (https://github.com/llvm/llvm-project/pull/249103).
+    # The object allocators return a pointer past a header (`RefHeader` with
+    # arc/orc, `Cell` with refc/markAndSweep) that `nimIncRef`, `asgnRef` etc
+    # update via that same pointer, so they can't carry the attribute.
+    const noAllocsize = not 0'u64
+
     # TODO this constant should be set based on the _target_, not `nlvm` itself
     const MemAlign =
       when defined(nimMemAlignTiny):
@@ -4886,10 +4894,10 @@ proc addNimFunction(g: LLGen, sym: PSym): llvm.ValueRef =
         "allocSharedImpl": (AllocFnKindUninitialized, allocsize(0)),
         "alloc0Impl": (AllocFnKindZeroed, allocsize(0)),
         "allocShared0Impl": (AllocFnKindZeroed, allocsize(0)),
-        "newObj": (AllocFnKindZeroed, allocsize(1)),
-        "newObjRC1": (AllocFnKindZeroed, allocsize(1)),
-        "newObjNoInit": (AllocFnKindUninitialized, allocsize(1)),
-        "rawNewObj": (AllocFnKindUninitialized, allocsize(1)),
+        "newObj": (AllocFnKindZeroed, noAllocsize),
+        "newObjRC1": (AllocFnKindZeroed, noAllocsize),
+        "newObjNoInit": (AllocFnKindUninitialized, noAllocsize),
+        "rawNewObj": (AllocFnKindUninitialized, noAllocsize),
         "alloc": (AllocFnKindUninitialized, allocsize(1)),
         "rawAlloc": (AllocFnKindUninitialized, allocsize(1)),
         "alloc0": (AllocFnKindZeroed, allocsize(1)),
@@ -4900,8 +4908,8 @@ proc addNimFunction(g: LLGen, sym: PSym): llvm.ValueRef =
     #      order which is weird
     let allocParamAlignedFns = toTable(
       {
-        "nimNewObj": (AllocFnKindZeroed, allocsize(0), 1),
-        "nimNewObjUninit": (AllocFnKindUninitialized, allocsize(0), 1),
+        "nimNewObj": (AllocFnKindZeroed, noAllocsize, 1),
+        "nimNewObjUninit": (AllocFnKindUninitialized, noAllocsize, 1),
         "alignedAlloc": (AllocFnKindUninitialized, allocsize(0), 1),
         "alignedAlloc0": (AllocFnKindZeroed, allocsize(0), 1),
       }
@@ -4913,7 +4921,8 @@ proc addNimFunction(g: LLGen, sym: PSym): llvm.ValueRef =
       f.addFuncAttribute(
         g.lc.createEnumAttribute(attrAllockind, AllocFnKindAlloc or attrs[0])
       )
-      f.addFuncAttribute(g.lc.createEnumAttribute(attrAllocsize, attrs[1]))
+      if attrs[1] != noAllocsize:
+        f.addFuncAttribute(g.lc.createEnumAttribute(attrAllocsize, attrs[1]))
       f.addAttributeAtIndex(
         AttributeIndex(AttributeReturnIndex),
         g.lc.createEnumAttribute(attrAlign, MemAlign),
@@ -4928,7 +4937,8 @@ proc addNimFunction(g: LLGen, sym: PSym): llvm.ValueRef =
           attrAllockind, AllocFnKindAlloc or AllocFnKindAligned or attrs[0]
         )
       )
-      f.addFuncAttribute(g.lc.createEnumAttribute(attrAllocsize, attrs[1]))
+      if attrs[1] != noAllocsize:
+        f.addFuncAttribute(g.lc.createEnumAttribute(attrAllocsize, attrs[1]))
       f.addAttributeAtIndex(
         AttributeIndex(attrs[2] + 1), g.lc.createEnumAttribute(attrAllocalign, 0)
       )
