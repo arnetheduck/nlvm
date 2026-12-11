@@ -9387,6 +9387,12 @@ proc genNodeBracketExprSeq(
       prepareMutation and n[0].typ.skipTypes(abstractVarRange).kind == tyString and
       optSeqDestructors in g.config.globalOptions
 
+    # Evaluate the index before the sequence: the index expression may grow
+    # the sequence (reallocating its payload), so the base must be read only
+    # afterwards - the order the C backend emits.
+    bx = g.genNode(n[1], true).v
+    bi = g.buildNimIntCast(bx, g.isUnsigned(n[1].typ))
+
     axp = g.genNode(n[0], not prepareMutation)
     ax =
       if prepareMutation:
@@ -9394,8 +9400,6 @@ proc genNodeBracketExprSeq(
         g.buildLoadValue(g.llType(n[0].typ), axp)
       else:
         axp
-    bx = g.genNode(n[1], true).v
-    bi = g.buildNimIntCast(bx, g.isUnsigned(n[1].typ))
     seqTy = g.llSeqPayloadType(n[0].typ)
   if optBoundsCheck in g.f.options:
     let
