@@ -5,7 +5,7 @@
 import
   std/[algorithm, dynlib, os, strutils, sequtils, sets, tables],
   compiler/[
-    aliases, ast, astalgo, astmsgs, bitsets, cgmeth, extccomp, idents,
+    aliases, ast, astalgo, astmsgs, bitsets, cgmeth, extccomp, idents, itemids,
     injectdestructors, lineinfos, lowerings, magicsys, mangleutils, modulegraphs, msgs,
     nimsets, options, passes, pathutils, platform, ropes, semparallel, sighashes, spawn,
     transf, trees, types, wordrecg,
@@ -213,7 +213,7 @@ proc llGenericSeqType(g: LLGen): llvm.TypeRef
 proc llOpenArrayType(g: LLGen): llvm.TypeRef
 proc llClosureType(g: LLGen): llvm.TypeRef
 proc llSeqPayloadType(g: LLGen, typ: PType): llvm.TypeRef
-proc fieldIndex(g: LLGen, typ: PType, sym: PSym): seq[FieldPath]
+proc fieldIndex(g: LLGen, typ: PType, sym: PSym, matchByName = false): seq[FieldPath]
 proc callMemset(g: LLGen, tgt, v, len: llvm.ValueRef)
 proc callCompilerProc(
   g: LLGen,
@@ -525,6 +525,11 @@ proc fillLoc(a: var TLoc, k: TLocKind, lode: PNode, s: TStorageLoc) =
     a.lode = lode
     a.storage = s
 
+proc fillLocOf(sym: PSym, k: TLocKind, lode: PNode, s: TStorageLoc) =
+  var l = sym.loc
+  fillLoc(l, k, lode, s)
+  sym.loc = l
+
 proc encodeName(name: string): string =
   result = mangle(name)
   result = $result.len & result
@@ -581,7 +586,15 @@ proc encodeType(g: LLGen, t: PType): string =
     else:
       val.add $t.n[0].intVal & "_" & $t.n[1].intVal
     result = encodeName(val)
-  of tyString .. tyUInt64, tyPointer, tyBool, tyChar, tyVoid, tyAnything, tyNil, tyEmpty:
+  of tyString .. tyUInt64,
+      tyPointer,
+      tyBool,
+      tyChar,
+      tyVoid,
+      tyAnything,
+      tyNil,
+      tyEmpty,
+      tyNone:
     result = encodeName(kindName)
   of tyAlias, tyInferred, tyOwned:
     result = encodeType(g, t.elementType)
@@ -610,7 +623,9 @@ proc llName(g: LLGen, s: PSym): string =
       result = s.name.s.mangle.rope
       result.add mangleProcNameExt(g.graph, s)
 
-    s.loc.snippet = result
+    var sl = s.loc
+    sl.snippet = result
+    s.loc = sl
   else:
     result = s.loc.snippet
 
@@ -626,7 +641,7 @@ const irrelevantForBackend = {
   tyAlias, tySink, tyInferred, tyOwned,
 }
 
-func assignCopy(sym: PSym): set[TAssignmentFlag] =
+proc assignCopy(sym: PSym): set[TAssignmentFlag] =
   if lfNoDeepCopy in sym.loc.flags:
     {}
   else:
@@ -660,16 +675,18 @@ proc llName(g: LLGen, typ: PType, sig: SigHash): string =
     else:
       break
   let typ = if typ.kind in {tyAlias, tySink, tyOwned}: typ.elementType else: typ
-  if typ.loc.snippet == "":
-    typ.typeName(typ.loc.snippet)
-    typ.loc.snippet.add $sig
+  var l = typ.loc
+  if l.snippet == "":
+    typ.typeName(l.snippet)
+    l.snippet.add $sig
+    typ.loc = l
   else:
     when defined(debugSigHashes):
       # check consistency:
       var tn = newRopeAppender()
       typ.typeName(tn)
-      assert($typ.loc.snippet == $(tn & $sig))
-  result = typ.loc.snippet
+      assert(l.snippet == tn & $sig)
+  result = l.snippet
   if result == "":
     internalError(g.config, "getTypeName: " & $typ.kind)
 
@@ -1840,6 +1857,7 @@ proc llStringType(g: LLGen): llvm.TypeRef =
   if g.primitives[tyString] == nil:
     g.primitives[tyString] =
       if optSeqDestructors in g.config.globalOptions:
+        # strings are value types (NimStringV2)
         g.llMagicType("NimStringV2")
       else:
         g.ptrTy # g.llStringPayloadType().pointerType()
@@ -2160,7 +2178,7 @@ proc addStructFields(
       tags = n[0].sym
       tagTy = g.llType(tags.typ)
 
-    fillLoc(tags.loc, locField, n, OnUnknown)
+    fillLocOf(tags, locField, n, OnUnknown)
     let ep = addr elements
     discard g.addField(mapper, tagTy, tags) do(pad: int):
       ep[].add(llvm.arrayType(g.primitives[tyUInt8], cuint pad))
@@ -2208,7 +2226,7 @@ proc addStructFields(
     if field.typ.isEmptyType():
       return
 
-    fillLoc(field.loc, locField, n, OnUnknown)
+    fillLocOf(field, locField, n, OnUnknown)
 
     let fieldTy = g.llType(field.typ)
     let ep = addr elements
@@ -3453,21 +3471,21 @@ proc llProcType(g: LLGen, typ: PType, closure = false, sret = true): llvm.TypeRe
   if sret and g.isInvalidReturnType(typ[0]):
     argTypes.add(g.ptrTy) # retType.pointerType()
     if typ[0].sym != nil:
-      incl(typ[0].sym.loc.flags, lfIndirect)
-      typ[0].sym.loc.storage = OnUnknown
+      incl(typ[0].sym.locImpl.flags, lfIndirect)
+      typ[0].sym.locImpl.storage = OnUnknown
     retType = g.voidTy
 
   for param in typ.procParams():
-    fillLoc(param.sym.loc, locParam, param, param.sym.paramStorageLoc)
+    fillLocOf(param.sym, locParam, param, param.sym.paramStorageLoc)
 
     if g.llPassAsPtr(param.sym, typ[0]):
-      incl(param.sym.loc.flags, lfIndirect)
-      param.sym.loc.storage = OnUnknown
+      incl(param.sym.locImpl.flags, lfIndirect)
+      param.sym.locImpl.storage = OnUnknown
 
     let symTyp = param.sym.typ.skipTypes({tyGenericInst})
     if skipTypes(symTyp, {tyVar, tyLent, tySink}).kind in {tyOpenArray, tyVarargs}:
       if symTyp.kind in {tyVar, tyLent}:
-        param.sym.loc.storage = OnUnknown
+        param.sym.locImpl.storage = OnUnknown
       # In call arguments, we'll split `.openArray` into its constituent parts
       # to match the cgen - then we'll reconstruct the .openArray in the
       # function preamble - in the cgen, this is called "reification" but
@@ -3490,11 +3508,12 @@ proc fieldIndexFields(
     ty: llvm.TypeRef,
     sym: PSym,
     union: bool,
+    matchByName: bool,
 ): seq[FieldPath] =
   case n.kind
   of nkRecList:
     for child in n:
-      result = g.fieldIndexFields(mapper, child, ty, sym, union)
+      result = g.fieldIndexFields(mapper, child, ty, sym, union, matchByName)
       if result.len > 0:
         return
   of nkRecCase:
@@ -3504,7 +3523,12 @@ proc fieldIndexFields(
       tagTy = g.llType(tags.typ)
       tagElement = g.addField(mapper, tagTy, tags)
 
-    if tags.name.s == sym.name.s:
+    let tagMatch =
+      if matchByName:
+        tags.name.s == sym.name.s
+      else:
+        tags.itemId == sym.itemId or matchesDerivedFieldId(tags.itemId, sym.itemId)
+    if tagMatch:
       return @[FieldPath((n, ty, tagElement, tagTy))]
 
     let
@@ -3519,7 +3543,9 @@ proc fieldIndexFields(
       var recMapper = FieldMapper(packed: mapper.packed)
       let
         variantTy = g.lc.getTypeByName2(caseTypeName(ty, tags, j))
-        inRec = g.fieldIndexFields(recMapper, n[j].lastSon, variantTy, sym, false)
+        inRec = g.fieldIndexFields(
+          recMapper, n[j].lastSon, variantTy, sym, false, matchByName
+        )
       if inRec.len > 0:
         return @[FieldPath((n, ty, storeElement, variantTy))] & inRec
   of nkSym:
@@ -3529,7 +3555,12 @@ proc fieldIndexFields(
 
     let element = g.addField(mapper, g.llType(field.typ), field)
 
-    if n.sym.name.s == sym.name.s:
+    let fieldMatch =
+      if matchByName:
+        field.name.s == sym.name.s
+      else:
+        field.itemId == sym.itemId or matchesDerivedFieldId(field.itemId, sym.itemId)
+    if fieldMatch:
       if union:
         return @[FieldPath((n, ty, 0, g.llType(field.typ)))]
 
@@ -3538,7 +3569,7 @@ proc fieldIndexFields(
     g.config.internalError(n.info, "Unhandled field index")
   return @[]
 
-proc fieldIndex(g: LLGen, typ: PType, sym: PSym): seq[FieldPath] =
+proc fieldIndex(g: LLGen, typ: PType, sym: PSym, matchByName = false): seq[FieldPath] =
   let
     typ = typ.skipTypes(skipPtrs)
     ty = g.llType(typ)
@@ -3551,12 +3582,31 @@ proc fieldIndex(g: LLGen, typ: PType, sym: PSym): seq[FieldPath] =
       # Look in base types first
       let supTyp = typ.baseClass.skipTypes(skipPtrs)
       discard g.addField(mapper, g.llType(supTyp), supTyp)
-      let s = g.fieldIndex(supTyp, sym)
+      let s = g.fieldIndex(supTyp, sym, matchByName)
       if s.len > 0:
         return @[FieldPath((typ.n, ty, 0, nil))] & s
     elif typ.hasMTypeField: # Skip m_type in inheritable root object
       discard g.addField(mapper, g.ptrTy, int(g.ptrBits div 8), int(g.ptrBits div 8))
-  g.fieldIndexFields(mapper, typ.n, ty, sym, tfUnion in typ.flags)
+
+  let own =
+    g.fieldIndexFields(mapper, typ.n, ty, sym, tfUnion in typ.flags, matchByName)
+  if own.len > 0:
+    return own
+  if matchByName:
+    return @[]
+
+  # Fallback: match by name (symbol copies from other module instances)
+  var mapper2 = FieldMapper(packed: tfPacked in typ.flags)
+  if typ.kind != tyTuple:
+    if typ.baseClass != nil:
+      let supTyp = typ.baseClass.skipTypes(skipPtrs)
+      discard g.addField(mapper2, g.llType(supTyp), supTyp)
+      let s = g.fieldIndex(supTyp, sym, true)
+      if s.len > 0:
+        return @[FieldPath((typ.n, ty, 0, nil))] & s
+    elif typ.hasMTypeField:
+      discard g.addField(mapper2, g.ptrTy, int(g.ptrBits div 8), int(g.ptrBits div 8))
+  g.fieldIndexFields(mapper2, typ.n, ty, sym, tfUnion in typ.flags, true)
 
 proc rootIndex(g: LLGen, typ: PType): seq[llvm.ValueRef] =
   let zero = g.gep0
@@ -4161,9 +4211,9 @@ proc externGlobal(g: LLGen, s: PSym): LLValue =
 proc genLocal(g: LLGen, n: PNode): LLValue =
   let s = n.sym
   if s.loc.k == locNone:
-    fillLoc(s.loc, locLocalVar, n, OnStack)
+    fillLocOf(s, locLocalVar, n, OnStack)
     if s.kind == skLet:
-      incl(s.loc.flags, lfNoDeepCopy)
+      incl(s.locImpl.flags, lfNoDeepCopy)
 
   let lv = LLValue(v: g.localAlloca(s), lode: n, storage: s.loc.storage)
   g.symbols[s.id] = lv
@@ -4180,7 +4230,7 @@ proc genGlobal(g: LLGen, n: PNode, isConst: bool): LLValue =
     return g.refGlobal(g.symbols[sym.id], name, ty)
 
   if sym.loc.k == locNone:
-    fillLoc(sym.loc, locGlobalVar, n, if isConst: OnStatic else: OnHeap)
+    fillLocOf(sym, locGlobalVar, n, if isConst: OnStatic else: OnHeap)
 
   # Couldn't find by id - should we get by name also? this seems to happen for
   # stderr for example which turns up with two different id:s.. what a shame!
@@ -4967,7 +5017,7 @@ proc genFunction(g: LLGen, s: PSym): LLValue =
       ty = g.llProcType(typ, typ.callConv == ccClosure)
     return g.refFunction(g.symbols[s.id], name, ty)
 
-  fillLoc(s.loc, locProc, s.ast[namePos], OnStack)
+  fillLocOf(s, locProc, s.ast[namePos], OnStack)
   let name = g.llName(s)
 
   if lfDynamicLib in s.loc.flags:
@@ -5071,7 +5121,7 @@ proc genFunctionWithBody(g: LLGen, s: PSym): LLValue =
         let resNode = s.ast[resultPos]
         let res = resNode.sym
         if sfNoInit in s.flags:
-          incl(res.flags, sfNoInit)
+          res.incl(sfNoInit)
         if not g.isInvalidReturnType(res.typ):
           let resv = g.genLocal(resNode)
           ret = (g.llType(res.typ), resv.v)
@@ -5235,6 +5285,45 @@ proc genFakeCall(g: LLGen, n: PNode, o: var LLValue, load: bool): bool =
     return false
 
   let s = nf.sym
+  # overflow-checked integer arithmetic - these are #define'd to
+  # overflow-checking builtins (or a plain remainder) in nimbase.h,
+  # so lower them to the corresponding LLVM intrinsics
+  case s.name.s
+  of "nimAddInt", "nimAddInt64", "nimSubInt", "nimSubInt64", "nimMulInt", "nimMulInt64":
+    let
+      a = g.genNode(n[1], true).v
+      b = g.genNode(n[2], true).v
+      res = g.genNode(n[3], true).v
+      op =
+        case s.name.s
+        of "nimSubInt", "nimSubInt64": "ssub"
+        of "nimMulInt", "nimMulInt64": "smul"
+        else: "sadd"
+      intrName =
+        "llvm." & op & ".with.overflow.i" & $llvm.getIntTypeWidth(a.typeOfX()).int64
+      # declare the intrinsic manually - Function::Create sets the
+      # intrinsic ID from the name
+      aty = a.typeOfX()
+      fty =
+        llvm.functionType(llvm.structTypeInContext(g.lc, @[aty, g.int1Ty]), @[aty, aty])
+      intr = g.m.getOrInsertFunction(intrName, fty)
+      r = g.b.buildCall2(fty, intr, @[a, b], g.nn(op & ".ovf", n))
+      val = g.b.buildExtractValue(r, 0, g.nn(op & ".val", n))
+      flag = g.b.buildExtractValue(r, 1, g.nn(op & ".flag", n))
+    discard g.b.buildStore(val, res)
+    o = LLValue(v: flag)
+    return true
+  of "nimModInt", "nimModInt64":
+    # #define'd to a plain remainder in nimbase.h, never overflows
+    let
+      a = g.genNode(n[1], true).v
+      b = g.genNode(n[2], true).v
+      res = g.genNode(n[3], true).v
+    discard g.b.buildStore(g.b.buildSRem(a, b, g.nn("srem", n)), res)
+    o = LLValue(v: g.constInt1(false))
+    return true
+  else:
+    discard
   case s.originatingModule.name.s
   of "sysatomics":
     case s.name.s
@@ -7143,7 +7232,7 @@ proc makeAddr(n: PNode, idgen: IdGenerator): PNode =
     result = n
   else:
     result = newTree(nkHiddenAddr, n)
-    result.typ() = makePtrType(n.typ, idgen)
+    result.typ = makePtrType(n.typ, idgen)
 
 proc genMagicNewSeq(g: LLGen, n: PNode) =
   if optSeqDestructors in g.config.globalOptions:
@@ -8392,7 +8481,7 @@ proc genMagicIsNil(g: LLGen, n: PNode): LLValue =
 
 proc genMagicArrToSeq(g: LLGen, n: PNode): LLValue =
   if n[1].kind == nkBracket:
-    n[1].typ() = n.typ
+    n[1].typ = n.typ
     return g.genNode(n[1], true)
 
   let
@@ -8761,12 +8850,14 @@ proc genMagic(g: LLGen, n: PNode, load: bool, dest: LLValue): LLValue =
     result = g.genMagicSlice(n, load, n.typ)
   of mEnsureMove:
     result = g.genNode(n[1], load)
+  of mDup:
+    result = g.genNode(n[1], load)
   of mAsgn:
     let kind = if n[0].sym.name.s == "=sink": nkSinkAsgn else: nkAsgn
     let lhs = n[1].skipHiddenAddr
     let nx = newTreeI(kind, n.info, lhs, n[2])
     nx.typ = n.typ
-    g.genNode(n, load, dest)
+    g.genNode(nx, load, dest)
   else:
     g.config.internalError(n.info, "Unhandled magic: " & $op)
 
@@ -9296,6 +9387,12 @@ proc genNodeBracketExprSeq(
       prepareMutation and n[0].typ.skipTypes(abstractVarRange).kind == tyString and
       optSeqDestructors in g.config.globalOptions
 
+    # Evaluate the index before the sequence: the index expression may grow
+    # the sequence (reallocating its payload), so the base must be read only
+    # afterwards - the order the C backend emits.
+    bx = g.genNode(n[1], true).v
+    bi = g.buildNimIntCast(bx, g.isUnsigned(n[1].typ))
+
     axp = g.genNode(n[0], not prepareMutation)
     ax =
       if prepareMutation:
@@ -9303,8 +9400,6 @@ proc genNodeBracketExprSeq(
         g.buildLoadValue(g.llType(n[0].typ), axp)
       else:
         axp
-    bx = g.genNode(n[1], true).v
-    bi = g.buildNimIntCast(bx, g.isUnsigned(n[1].typ))
     seqTy = g.llSeqPayloadType(n[0].typ)
   if optBoundsCheck in g.f.options:
     let
@@ -10235,7 +10330,7 @@ proc genNodeTryStmt(g: LLGen, n: PNode, load: bool): LLValue =
 
 # Tells whether `node` is reachable from `ancestor` - used to detect a `raise`
 # that is already inside a finally block we are about to generate (#26189).
-func isDescendant(ancestor, node: PNode): bool =
+proc isDescendant(ancestor, node: PNode): bool =
   var stack = @[ancestor]
   var seen = initTable[int, bool]()
   while stack.len > 0:
@@ -10369,7 +10464,7 @@ proc genNodeBlockStmt(g: LLGen, n: PNode) =
     if n[0].kind != nkEmpty:
       # named block?
       var sym = n[0].sym
-      sym.loc.k = locOther
+      sym.locImpl.k = locOther
       sym.position = g.f.breakIdx + 1
     g.genNode(n[1])
     let scope = g.f.endBlock()
@@ -10396,7 +10491,7 @@ proc genNodeBlockExpr(g: LLGen, n: PNode, load: bool, dest: LLValue): LLValue =
     if n[0].kind != nkEmpty:
       # named block?
       var sym = n[0].sym
-      sym.loc.k = locOther
+      sym.locImpl.k = locOther
       sym.position = g.f.breakIdx + 1
 
     result = g.genNode(n[1], load, dest)
@@ -10621,6 +10716,12 @@ proc newLLGen(
     tm: TargetMachineRef,
     lto: LtoKind,
 ): LLGen =
+  if graph.config.usesSso() and
+      graph.config.selectedGC in {gcArc, gcOrc, gcYrc, gcAtomicArc, gcHooks}:
+    graph.config.internalError(
+      "nlvm does not support SSO strings (--strings:sso) with this memory manager"
+    )
+
   let
     lc = llvm.contextCreate()
 
