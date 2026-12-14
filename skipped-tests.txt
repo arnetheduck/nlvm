@@ -70,7 +70,6 @@ tests/codegen/tgenbif.nim c --genBif:on # Assertion / reExitcodesDiffer
 tests/codegen/titaniummangle.nim c --debugger:native --mangle:cpp # Unclassified / reCodeNotFound
 tests/codegen/titaniummangle.nim c --debugger:native # Unclassified / reCodeNotFound
 tests/codegen/titaniummangle_nim.nim c --debugger:native --mangle:nim # Unclassified / reCodeNotFound
-tests/compilerapi/tcompilerapi.nim c # Linker / reNimcCrash
 tests/compiler/tasm2.nim c # Compiler/internal / reNimcCrash
 tests/compiler/tasm.nim c # Compiler/internal / reNimcCrash
 tests/compiler/tasmvolatile.nim c # Compiler/internal / reNimcCrash
@@ -244,8 +243,6 @@ tests/ic/ttypeoffer_temp.nim c # Compiler/error / reNimcCrash
 tests/ic/tunusedresultcapture_temp.nim c # Compiler/error / reNimcCrash
 tests/iter/tnestedclosures.nim c # LLVM IR / reNimcCrash
 tests/iter/tshallowcopy_closures.nim c --mm:refc # Unclassified / reCodeNotFound
-tests/iter/tyieldintry.nim c --experimental:strictdefs # Runtime Crash / reExitcodesDiffer
-tests/iter/tyieldintry.nim c # Runtime Crash / reExitcodesDiffer
 tests/let/timportc.nim c # Pragmas/{.emit.} / reNimcCrash
 tests/macros/t18203.nim c --hint:SuccessX:off --hint:Link:off --hint:Conf:off --hint:CC:off --hint:XDeclaredButNotUsed:on # Unclassified / reMsgsDiffer
 tests/macros/tmemit.nim c # Pragmas/{.emit.} / reNimcCrash
@@ -371,7 +368,6 @@ tests/threads/tthreadallocatorpool.nim c  --threads:on -d:release --mm:arc --thr
 tests/threads/tthreadallocatorpool.nim c  --threads:on -d:release --mm:orc --threads:on # Assertion / reExitcodesDiffer
 tests/tools/tctags2.nim c # Compiler/error / reNimcCrash
 tests/tools/tctags.nim c # Compiler/error / reNimcCrash
-tests/tools/tnimgrep.nim c # Unclassified / reExitcodesDiffer
 tests/types/tforwardcycletimeout.nim c # Unclassified / reTimeout
 tests/vm/tbroadcastarray.nim c --mm:orc # LLVM IR / reNimcCrash
 tests/vm/tbroadcastarray.nim c --mm:refc # LLVM IR / reNimcCrash

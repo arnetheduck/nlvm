@@ -10399,6 +10399,7 @@ proc genNodeRaiseStmt(g: LLGen, n: PNode) =
 
 proc blockLeave(g: LLGen, howManyTrys: int) =
   var stack = newSeq[LLEhEntry](0)
+  var excepts = 0
 
   for i in 1 .. howManyTrys:
     # The finally block conceptually runs after the try block has ended, so
@@ -10406,6 +10407,13 @@ proc blockLeave(g: LLGen, howManyTrys: int) =
     let tryStmt = g.f.nestedTryStmts.pop
 
     stack.add(tryStmt)
+
+    # Leaving an `except` handler via return/break must release the handled
+    # exception, otherwise ehGlobals.caughtExceptions keeps pointing at it and
+    # getCurrentException/Msg return a stale value. Mirror the C backend's
+    # `blockLeaveActions`, which pops one exception per `except` level left.
+    if tryStmt.inExcept and not tryStmt.inFin:
+      inc excepts
 
     let fin = tryStmt.n.finNode
     if fin != nil and not tryStmt.inFin:
@@ -10415,6 +10423,9 @@ proc blockLeave(g: LLGen, howManyTrys: int) =
 
   for i in countdown(howManyTrys - 1, 0):
     g.f.nestedTryStmts.add(stack[i])
+
+  for i in 1 .. excepts:
+    discard g.callCompilerProc("nlvmEndCatch", [], noInvoke = true)
 
 proc genNodeReturnStmt(g: LLGen, n: PNode) =
   if (n[0].kind != nkEmpty):
