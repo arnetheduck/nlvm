@@ -353,7 +353,6 @@ proc nlvmReraise() {.compilerproc, noreturn.} =
     nlvmRaise((ref ReraiseDefect)(msg: "no exception to reraise"))
 
   dprintf("Reraise %p\n", unwindException)
-  ehGlobals.closureException = nil # Just in case, see workaround notes
 
   if unwindException[].isNative():
     let exceptionHeader = unwindException.toNlvmException()
