@@ -54,7 +54,10 @@ proc useBuiltinCC*(conf: ConfigRef): bool =
 
 proc getLinker(conf: ConfigRef, target: string): string =
   if conf.useBuiltinCC():
-    &"{getAppFilename()} --hints:off cc --target={target}"
+    if target.len > 0:
+      &"{getAppFilename()} --hints:off cc --target={target}"
+    else:
+      &"{getAppFilename()} --hints:off cc"
   else:
     var linkerExe = getConfigVar(conf, conf.cCompiler, ".linkerexe")
     if linkerExe.len == 0:
@@ -88,6 +91,12 @@ proc linkGNU(conf: ConfigRef, target: string) =
   # It is loosely based on `Linker::ConstructJob` for the various platforms,
   # as found in:
   # https://github.com/llvm/llvm-project/blob/llvmorg-21.1.8/clang/lib/Driver/ToolChains/Gnu.cpp#L283
+
+  # Freestanding targets (e.g. `--os:standalone`) get an "unknown" OS in their
+  # triple, which the clang driver cannot resolve CRT files and libraries
+  # against; the C backend links such targets with the native toolchain, so
+  # query the linker driver natively (no `--target`) for those.
+  let target = if conf.target.targetOS == osStandalone: "" else: target
 
   let filePaths = conf.printSearchDirs(target)
   let linkOpts = parseCmdLine(conf.linkOptions) & parseCmdLine(conf.linkOptionsCmd)
@@ -199,6 +208,20 @@ proc linkGNU(conf: ConfigRef, target: string) =
           args.add ["-dynamic-linker", "/lib/ld-linux-aarch64.so.1"]
         else:
           discard
+      of osStandalone:
+        # Standalone executables carry their own `_start` (no crt1.o), but on a
+        # hosted OS they still link against the host C library - e.g. a
+        # `{.importc.}`-based panicoverride - so the host's dynamic loader is
+        # needed to bring it in.
+        case conf.target.targetCPU
+        of cpuAmd64:
+          args.add ["-dynamic-linker", "/lib64/ld-linux-x86-64.so.2"]
+        of cpuI386:
+          args.add ["-dynamic-linker", "/lib/ld-linux.so.2"]
+        of cpuArm64:
+          args.add ["-dynamic-linker", "/lib/ld-linux-aarch64.so.1"]
+        else:
+          discard
       of osFreebsd:
         args.add ["-dynamic-linker", "/libexec/ld-elf.so.1"]
       of osNetbsd:
@@ -212,8 +235,13 @@ proc linkGNU(conf: ConfigRef, target: string) =
 
   args.add ["-o", exefile.string]
 
+  # Standalone executables carry their own `_start` (see `genMain`), so the C
+  # runtime's startup files must not be linked in - they would collide with it.
+  let hasOwnStart =
+    conf.target.targetOS == osStandalone and
+    {optNoMain, optGenDynLib, optGenStaticLib} * conf.globalOptions == {}
   if "-nostdlib" notin linkOpts and "-nostartfiles" notin linkOpts and
-      "-r" notin linkOpts:
+      "-r" notin linkOpts and not hasOwnStart:
     if not isShared and not isAndroid:
       let crt1 =
         if isPIE:

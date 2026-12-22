@@ -50,6 +50,7 @@ type
     nestedTryStmts: seq[LLEhEntry]
     withinLoop: int
     clenv: llvm.ValueRef
+    envSym: PSym # hidden `:envP` closure-env param of this routine, if any
     ds: llvm.MetadataRef
     breakIdx: int
     sections: array[SectionKind, llvm.BasicBlockRef]
@@ -170,6 +171,10 @@ type
     v: llvm.ValueRef
     lode: PNode # Origin node of this value
     storage: TStorageLoc
+    temp: bool
+      # The location is a fresh compiler temporary (the C backend's
+      # `locTemp`): it cannot alias call arguments, so the NRVO check
+      # in genCall may skip the aliasing analysis
 
   # Same as cgen, for easier genAssignment comparison
   TAssignmentFlag = enum
@@ -2465,6 +2470,8 @@ template withRecCase(n: PNode, ty: llvm.TypeRef, v: llvm.ValueRef, body: untyped
       g.b.buildStructGEP2(ty, v, cuint tagElement, g.nn("vari.tag", v))
     tag {.inject.} = g.b.buildLoad2(tagTy, tagGEP)
 
+  let discUnsigned = g.isUnsigned(tags.typ)
+
   let
     maxAlign = foldl(1 ..< n.len, max(a, g.maxAlign(n[b].lastSon)), 1)
     storeTy = g.lc.getTypeByName2(caseTypeName(ty, tags, 0))
@@ -2493,15 +2500,19 @@ template withRecCase(n: PNode, ty: llvm.TypeRef, v: llvm.ValueRef, body: untyped
               e = branch[j][1].intVal
 
               scmp = g.b.buildICmp(
-                llvm.IntSGE,
+                (if discUnsigned: llvm.IntUGE else: llvm.IntSGE),
                 tag,
-                tag.typeOfX().constInt(s.culonglong, llvm.True),
+                tag.typeOfX().constInt(
+                  s.culonglong, (if discUnsigned: llvm.False else: llvm.True)
+                ),
                 g.nn("vari.rng.s", branch),
               )
               ecmp = g.b.buildICmp(
-                llvm.IntSLE,
+                (if discUnsigned: llvm.IntULE else: llvm.IntSLE),
                 tag,
-                tag.typeOfX().constInt(e.culonglong, llvm.True),
+                tag.typeOfX().constInt(
+                  e.culonglong, (if discUnsigned: llvm.False else: llvm.True)
+                ),
                 g.nn("vari.tag.rng.e", branch),
               )
 
@@ -2511,7 +2522,9 @@ template withRecCase(n: PNode, ty: llvm.TypeRef, v: llvm.ValueRef, body: untyped
             g.b.buildICmp(
               llvm.IntEQ,
               tag,
-              tag.typeOfX().constInt(k.culonglong, llvm.True),
+              tag.typeOfX().constInt(
+                k.culonglong, (if discUnsigned: llvm.False else: llvm.True)
+              ),
               g.nn("vari.tag.cmp", branch),
             )
 
@@ -4528,6 +4541,9 @@ proc callReset(g: LLGen, typ: PType, v: LLValue) =
 
   if optSeqDestructors in g.config.globalOptions or supportsMemset(typ): # Fast path
     g.buildStoreNull(ty, v.v)
+    # the zero-store wipes the object's type header (and any embedded object
+    # type headers); restore them so the value is a valid default again
+    g.genObjectInit(typ, v.v)
   elif typ.kind in {tyString, tyRef, tySequence}:
     g.genRefAssign(v, ty.constNull())
   else:
@@ -5199,6 +5215,7 @@ proc genFunctionWithBody(g: LLGen, s: PSym): LLValue =
         g.f.clenv = arg
 
         let ls = lastSon(s.ast[paramsPos])
+        g.f.envSym = ls.sym
         let lt = g.llType(ls.sym.typ)
         if g.f.clenv == nil:
           g.config.internalError(s.ast.info, "env missing")
@@ -6053,35 +6070,48 @@ proc genCallArgs(
 
   args
 
+proc locationEscapes(g: LLGen, le: PNode, inTryStmt: bool): bool =
+  ## Whether the location `le` can be observed by a callee or after an
+  ## exception: a global, a location we do not own, a location reached
+  ## through a pointer, or (if `inTryStmt`) a local inside a 'try' statement.
+  var n = le
+  while true:
+    # do NOT follow nkHiddenDeref here!
+    case n.kind
+    of nkSym:
+      # we don't own the location so it escapes:
+      if n.sym.owner != g.f.sym:
+        return true
+      elif inTryStmt and n.sym.kind notin {skTemp, skResult}:
+        # it is also an observable store if the location is used
+        # in 'except' or 'finally' or after the 'try' statement that
+        # caught the exception. Compiler temporaries are not observable,
+        # see bug #25919. Neither is `result` deemed to be: a partially
+        # written `result` is accepted, a stack copy of a huge `result`
+        # is not (bug #26835).
+        return true
+      return false
+    of nkDotExpr, nkBracketExpr, nkObjUpConv, nkObjDownConv, nkCheckedFieldExpr:
+      n = n[0]
+    of nkHiddenStdConv, nkHiddenSubConv, nkConv:
+      n = n[1]
+    of nkHiddenDeref, nkDerefExpr:
+      if nfFreshDeref notin n.flags:
+        return true
+      # only the local `x` points to the fresh object: it is as observable
+      # as `x` is
+      n = n[0]
+    else:
+      # cannot analyse the location; assume the worst
+      return true
+
 proc preventNrvo(g: LLGen, dest, le, ri: PNode): bool =
   # from cgen, this detects when it is safe to use an existing memory location
   # to collect results from a call
-  proc locationEscapes(g: LLGen, le: PNode, inTryStmt: bool): bool =
-    var n = le
-    while true:
-      # do NOT follow nkHiddenDeref here!
-      case n.kind
-      of nkSym:
-        # we don't own the location so it escapes:
-        if n.sym.owner != g.f.sym:
-          return true
-        elif inTryStmt and sfUsedInFinallyOrExcept in n.sym.flags:
-          # it is also an observable store if the location is used
-          # in 'except' or 'finally'
-          return true
-        return false
-      of nkDotExpr, nkBracketExpr, nkObjUpConv, nkObjDownConv, nkCheckedFieldExpr:
-        n = n[0]
-      of nkHiddenStdConv, nkHiddenSubConv, nkConv:
-        n = n[1]
-      else:
-        # cannot analyse the location; assume the worst
-        return true
-
   if le != nil:
     for i in 1 ..< ri.len:
       let r = ri[i]
-      if isPartOf(le, r) != arNo:
+      if isPartOf(le, r, {pfStructural}) != arNo:
         return true
     # we use the weaker 'canRaise' here in order to prevent too many
     # annoying warnings, see #14514
@@ -6091,7 +6121,7 @@ proc preventNrvo(g: LLGen, dest, le, ri: PNode): bool =
   if dest != nil and dest != le:
     for i in 1 ..< ri.len:
       let r = ri[i]
-      if isPartOf(dest, r) != arNo:
+      if isPartOf(dest, r, {pfStructural}) != arNo:
         return true
 
 proc genCall(g: LLGen, le, n: PNode, load: bool, dest: LLValue): LLValue =
@@ -6117,9 +6147,14 @@ proc genCall(g: LLGen, le, n: PNode, load: bool, dest: LLValue): LLValue =
     retArgs =
       if not cRet and g.isInvalidReturnType(ftyp[0]):
         if dest.v != nil and dest.lode != nil and
-            dest.v.typeOfX().getTypeKind == llvm.PointerTypeKind and
-            not (isPartOf(dest.lode, n) != arNo) and not g.preventNrvo(dest.lode, le, n):
-          needsReset = true
+            dest.v.typeOfX().getTypeKind == llvm.PointerTypeKind and (
+          dest.temp or
+          (not (isPartOf(dest.lode, n) != arNo) and not g.preventNrvo(dest.lode, le, n))
+        ):
+          # a fresh compiler temporary cannot alias the call arguments, so no
+          # aliasing analysis is needed. It is  zero-initialized, hence no reset
+          # is required either.
+          needsReset = not dest.temp
           @[dest.v]
         else:
           @[g.localAlloca(ftyp[0], g.nn("call.res.stack", n), init = true)]
@@ -6784,9 +6819,34 @@ proc genCallOrNode(g: LLGen, le, ri: PNode, ax: LLValue): LLValue =
   else:
     g.genAsgnNode(ri, le.typ, ax)
 
+proc reportLargeStackObject(g: LLGen, t: PType, what: string, info: TLineInfo) =
+  ## `--reportLargeStackObjects:N`: stack objects of at least N bytes are
+  ## reported, they easily overflow the stack.
+  let limit = g.config.largeStackObjectSize
+  if limit > 0:
+    let size = g.config.getSize(t)
+    if size >= limit:
+      let info =
+        if info.fileIndex != InvalidFileIdx:
+          info
+        elif g.f != nil and g.f.sym != nil:
+          g.f.sym.info
+        else:
+          g.module.sym.info
+      message(
+        g.config,
+        info,
+        warnLargeStackObject,
+        what & " of type '" & typeToString(t) & "' occupies " & $size &
+          " bytes of stack space",
+      )
+
 proc genSingleVar(g: LLGen, v: PSym, vn, value: PNode) =
   if sfGoto in v.flags:
     g.config.internalError(vn.info, "Goto vars not supported")
+
+  if sfGlobal notin v.flags:
+    g.reportLargeStackObject(v.typ, "local variable '" & v.name.s & "'", vn.info)
 
   let x =
     if sfGlobal in v.flags:
@@ -6819,8 +6879,12 @@ proc genSingleVar(g: LLGen, v: PSym, vn, value: PNode) =
       g.genObjectInit(v.typ, tmp.v)
       g.registerGcRoot(v, tmp.v)
       # oddly, variables in a loop in the global scope are tagged "global" even
-      # though they're local to the looping block
-      if g.f.withinLoop > 0:
+      # though they're local to the looping block, so they must be reset here.
+      # An explicit '{.global.}' of a routine instead carries sfPure next to
+      # sfGlobal (pragmas.nim wGlobal) and is initialised only once through the
+      # sfPure path below; resetting it on every iteration would wipe the global
+      # (tests/arc/t26247.nim).
+      if g.f.withinLoop > 0 and sfPure notin v.flags:
         g.callReset(v.typ, tmp)
 
       if value.kind != nkEmpty and sfPure in v.flags:
@@ -6871,8 +6935,14 @@ proc genClosureVar(g: LLGen, n: PNode) =
 
   if n[2].kind == nkEmpty:
     if sfNoInit notin n[0][1].sym.flags:
-      g.buildStoreNull(g.llType(n[0].typ), x.v)
-      g.genObjectInit(n[0].typ, x.v)
+      if optSeqDestructors notin g.config.globalOptions and
+          n[0].typ.skipTypes(abstractInst).kind notin {tyVar, tyLent}:
+        # refc: the env field can still hold the refs of a previous loop
+        # iteration, it is not a fresh location (#26706)
+        g.callReset(n[0].typ, x)
+      else:
+        g.buildStoreNull(g.llType(n[0].typ), x.v)
+        g.genObjectInit(n[0].typ, x.v)
   else:
     let bx = g.genCallOrNode(n[0], n[2], x)
     g.genAssignment(x, bx, n[0].typ, {needToCopy})
@@ -6938,9 +7008,14 @@ proc genAsgn(g: LLGen, n: PNode, fast: bool) =
     let
       le = n[0]
       ri = n[1]
-    let
-      ax = g.genNode(le, false, prepareMutation = true)
-      bx = g.genCallOrNode(le, ri, ax)
+    var ax = g.genNode(le, false, prepareMutation = true)
+    if ax.lode == nil and ri.kind == nkObjConstr:
+      # The object constructor decides between in-place construction and a
+      # temporary based on the destination's origin node (bug #26417); path
+      # expressions like `x.f` and `x[i]` do not carry their own lode, so the
+      # destination would otherwise be mistaken for a fresh location.
+      ax.lode = le
+    let bx = g.genCallOrNode(le, ri, ax)
 
     # TODO the cgen uses a fast assignment when assigning the return value
     #      of a call - this code emulates that but we should really mark
@@ -8363,7 +8438,9 @@ proc genMagicMove(g: LLGen, n: PNode, load: bool): LLValue =
     if g.config.selectedGC in {gcArc, gcAtomicArc, gcOrc}:
       g.genAssignment(tmpx, g.maybeLoadValue(ty, ax, lx), typ, {})
       var op = getAttachedOp(g.graph, n.typ, attachedWasMoved)
-      if op == nil:
+      # only an explicitly overridden `=wasMoved` replaces the reset; a
+      # synthesized one must not skip restoring embedded object type headers
+      if op == nil or sfOverridden notin op.flags:
         g.callReset(n[1].skipAddr.typ, ax)
       else:
         let
@@ -8864,7 +8941,13 @@ proc genMagic(g: LLGen, n: PNode, load: bool, dest: LLValue): LLValue =
     result = g.genNode(n[1], load)
   of mAsgn:
     let kind = if n[0].sym.name.s == "=sink": nkSinkAsgn else: nkAsgn
-    let lhs = n[1].skipHiddenAddr
+    let arg = n[1]
+    var lhs = arg.skipHiddenAddr
+    if lhs == arg and arg.typ != nil and
+        arg.typ.skipTypes(abstractInst).kind in {tyVar, tyLent}:
+      # the argument is already an address (e.g. a `var T` parameter that is
+      # passed on), so we need to dereference it:
+      lhs = newDeref(arg)
     let nx = newTreeI(kind, n.info, lhs, n[2])
     nx.typ = n.typ
     g.genNode(nx, load, dest)
@@ -8905,7 +8988,11 @@ proc genNodeSym(g: LLGen, n: PNode, load: bool): LLValue =
     else:
       v
   of skParam:
-    var v = g.symbols[sym.id]
+    var v =
+      if sym.name.s == closureEnvParamName and g.f.envSym != nil:
+        g.symbols[g.f.envSym.id]
+      else:
+        g.symbols[sym.id]
     if g.llPassAsPtr(sym, g.f.sym.typ[0]):
       v = g.buildLoadValue(g.ptrTy, v)
 
@@ -9149,8 +9236,55 @@ proc genNodeObjConstr(g: LLGen, n: PNode, load: bool, dest: LLValue): LLValue =
     typ = n.typ.skipTypes(abstractInstOwned)
     ty = g.llType(typ)
     isRef = typ.kind == tyRef
-    useTmp =
-      dest.v == nil or dest.lode == nil or isRef or (isPartOf(dest.lode, n) != arNo)
+    # A temporary is needed only when there is no writable destination or the
+    # constructor produces a ref. Aliasing between the field values and the
+    # destination is *not* a reason to bail out to a temporary: it is handled
+    # by hoisting the field values below, exactly as in the C backend's
+    # `genObjConstr` (bug #26417).
+    useTmp = dest.v == nil or dest.lode == nil or isRef
+
+  # If only aliasing prevents the construction in place, the field values are
+  # evaluated into field sized temporaries first instead of constructing the
+  # whole (potentially huge) object in a temporary (bug #26417).
+  # The reverse check (`pfBidirectional`) is required: a field value can read
+  # the destination through another `var` parameter or a pointer (bug
+  # #26687). It is decided by the roots of the locations the values read, so a
+  # read of a local or of an unrelated parameter does not count (bug #26904).
+  var hoisted: seq[LLValue] = @[]
+  if not useTmp and isPartOf(dest.lode, n, {pfStructural, pfBidirectional}) != arNo:
+    for i in 1 ..< n.len:
+      if n[i].firstSon.typ.skipTypes(abstractVar).kind in {tyOpenArray, tyVarargs}:
+        useTmp = true
+        break
+    if not useTmp:
+      for i in 1 ..< n.len:
+        let it = n[i]
+        if nfPreventCg in it.flags or isInertValue(it.secondSon):
+          hoisted.add LLValue()
+        else:
+          # Evaluate the field value into a field sized temporary *before* the
+          # destination is reset, so a value that aliases the destination at
+          # runtime (e.g. `c = C(data: o.c.data)` called with `c` and `o.c`
+          # aliasing) is not clobbered by the reset. This mirrors the C backend's
+          # `getTemp` + `expr` hoist in `genObjConstr` (bug #26869); capturing
+          # only the value's location is not enough for aggregates, which are
+          # copied by the reset/assignment that follows.
+          let val = it.secondSon
+          let ftyp = val.typ.skipTypes(abstractInstOwned)
+          let tmp = g.localAlloca(ftyp, g.nn("hoisted", val))
+          let tmpLoc = LLValue(v: tmp, storage: OnStack)
+          let bx = g.genAsgnNode(val, ftyp, tmpLoc)
+          g.genAssignment(tmpLoc, bx, ftyp, {needToCopy})
+          # The field loop feeds the hoisted value to `genAssignment`, which
+          # expects a loaded value for `loadAssignment` types (scalars, refs,
+          # seqs) and the *address* of the data for aggregates (it memcpy's
+          # from it). Mirror those two forms.
+          let hv =
+            if g.loadAssignment(ftyp):
+              g.b.buildLoad2(g.llType(ftyp), tmp)
+            else:
+              tmp
+          hoisted.add LLValue(v: hv, lode: val, storage: OnStack, temp: true)
 
   let v =
     if useTmp:
@@ -9184,8 +9318,17 @@ proc genNodeObjConstr(g: LLGen, n: PNode, load: bool, dest: LLValue): LLValue =
         v: g.toGEP(v.v, g.fieldIndex(typ, s[0].sym), "objconstr"),
         lode: s[1],
         storage: v.storage,
+        # the field lives in a fresh compiler temporary when the object itself
+        # is a temporary; as in the C backend's genFieldObjConstr (locTemp),
+        # such a field cannot alias the field values being assigned to it
+        temp: useTmp,
       )
-      bx = g.genAsgnNode(s[1], s[0].sym.typ, gep)
+      bx =
+        if i - 1 < hoisted.len and hoisted[i - 1].v != nil:
+          # the value was already evaluated into a temporary before the reset
+          hoisted[i - 1]
+        else:
+          g.genAsgnNode(s[1], s[0].sym.typ, gep)
     g.genAssignment(gep, bx, s[0].sym.typ, {needToCopy})
 
   if useTmp:
@@ -9271,9 +9414,21 @@ proc genNodeBracket(g: LLGen, n: PNode, load: bool): LLValue =
 
     result = g.maybeLoadValue(ty, result, load)
   of tySequence:
-    let
-      tmp = LLValue(v: g.localAlloca(typ, g.nn("bracket", n)), storage: OnStack)
-      seqTy = g.llSeqPayloadType(typ)
+    let seqTy = g.llSeqPayloadType(typ)
+
+    # bug #26519: evaluate the element values into temporaries *before* the
+    # payload is allocated. If an element raises while being evaluated (e.g. a
+    # bounds check), the payload does not exist yet and so cannot leak. The C
+    # backend sidesteps this by handing the partially-built sequence back to
+    # its caller through the `nimErr_` model; nlvm uses real exceptions, where
+    # an unwinding call would otherwise orphan the eagerly allocated payload.
+    var hoisted: seq[LLValue] = @[]
+    if optSeqDestructors in g.config.globalOptions and g.loadAssignment(typ.elemType):
+      for i in 0 ..< n.len:
+        let tv = g.genNode(n[i], true)
+        hoisted.add LLValue(v: tv.v, lode: n[i], storage: OnStack, temp: true)
+
+    let tmp = LLValue(v: g.localAlloca(typ, g.nn("bracket", n)), storage: OnStack)
 
     if optSeqDestructors in g.config.globalOptions:
       let
@@ -9300,7 +9455,12 @@ proc genNodeBracket(g: LLGen, n: PNode, load: bool): LLValue =
     for i in 0 ..< n.len:
       let
         gep = g.buildNimSeqDataGEP(seqTy, tmpl, g.constGEPIdx(i))
-        bx = g.genAsgnNode(n[i], typ.elemType, gep)
+        bx =
+          if i < hoisted.len and hoisted[i].v != nil:
+            # the value was already evaluated into a temporary above
+            hoisted[i]
+          else:
+            g.genAsgnNode(n[i], typ.elemType, gep)
       g.genAssignment(gep, bx, typ.elemType, {needToCopy})
     result = tmpl
   else:
@@ -9507,9 +9667,11 @@ proc genNodeDeref(g: LLGen, n: PNode, load: bool): LLValue =
       g.config.internalError(n.info, "deref " & $n[0].typ.kind)
       OnUnknown
 
-  LLValue(
-    v: g.maybeLoadValue(g.llType(n.typ), v.v, load), lode: v.lode, storage: storage
-  )
+  # The location's origin node is the deref node itself, not the node being
+  # dereferenced: alias analysis (e.g. the object constructor reverse check,
+  # bug #26687) keys off the deref, mirroring the C backend's genDeref which
+  # fills the destination with `putIntoDest(p, d, e, ...)`.
+  LLValue(v: g.maybeLoadValue(g.llType(n.typ), v.v, load), lode: n, storage: storage)
 
 proc genNodeIfExpr(g: LLGen, n: PNode, load: bool): LLValue =
   # Sometimes an nkIfStmt appears in the ast even though it looks more like
