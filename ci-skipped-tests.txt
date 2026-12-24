@@ -9,4 +9,8 @@ tests/gc/gctest c  -d:release --gc:boehm
 
 # TODO investigate
 tests/tools/tnimgrep.nim c
+tests/assert/t21195.nim c --verbosity:0 --os:standalone --mm:none
+tests/assert/t21195.nim c --verbosity:0 --os:standalone --mm:arc --threads:off -d:sizeOverflow
+tests/assert/t21195.nim c --verbosity:0 --os:standalone --mm:arc --threads:off -d:outOfMem
+tests/iter/tshallowcopy_closures.nim c --mm:refc
 
