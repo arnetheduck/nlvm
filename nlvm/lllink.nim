@@ -350,6 +350,10 @@ proc linkGNU(conf: ConfigRef, target: string) =
 proc linkMingw(conf: ConfigRef, target: string) =
   # https://github.com/llvm/llvm-project/blob/llvmorg-21.1.8/clang/lib/Driver/ToolChains/MinGW.cpp#L103
 
+  # As in linkGnu: standalone targets have an "unknown" OS in their triple,
+  # so query the linker driver natively (no `--target`) for those.
+  let target = if conf.target.targetOS == osStandalone: "" else: target
+
   let
     filePaths = conf.printSearchDirs(target)
     linkOpts = parseCmdLine(conf.linkOptions) & parseCmdLine(conf.linkOptionsCmd)
@@ -408,8 +412,18 @@ proc linkMingw(conf: ConfigRef, target: string) =
 
   args.add ["-o", addFileExt(conf.prepareToWriteOutput().string, "exe")]
 
+  # Standalone executables carry their own `_start` (see `genMain`), so the
+  # C runtime's startup files must not be linked in - they would collide
+  # with it (mirrors `hasOwnStart` in linkGnu).
+  let hasOwnStart =
+    conf.target.targetOS == osStandalone and
+    {optNoMain, optGenDynLib, optGenStaticLib} * conf.globalOptions == {}
+  if hasOwnStart:
+    args.add ["-e", "_start"]
+
   # Add startfiles unless requested not to
-  if "-nostdlib" notin linkOpts and "-nostartfiles" notin linkOpts:
+  if "-nostdlib" notin linkOpts and "-nostartfiles" notin linkOpts and
+      not hasOwnStart:
     if hasMdll or isShared:
       args.add conf.printFileName("dllcrt2.o", target)
     else:
@@ -501,7 +515,8 @@ proc linkMingw(conf: ConfigRef, target: string) =
     args.add "-lkernel32"
 
   # crtend
-  if "-nostdlib" notin linkOpts and "-nostartfiles" notin linkOpts:
+  if "-nostdlib" notin linkOpts and "-nostartfiles" notin linkOpts and
+      not hasOwnStart:
     args.add conf.printFileName("crtend.o", target)
 
   rawMessage(conf, hintLinking, args.mapIt(it.quoteShell).join(" "))
@@ -746,7 +761,10 @@ proc lllink*(conf: ConfigRef, target: string) =
       return
 
     if conf.cCompiler in {ccGcc, ccLLVM_Gcc, ccCLang}:
-      if conf.target.targetOS == osWindows:
+      # On a Windows host, `--os:standalone` still links against the native
+      # (mingw/PE) toolchain.
+      if conf.target.targetOS == osWindows or
+          (conf.target.targetOS == osStandalone and defined(windows)):
         linkMingw(conf, target)
       else:
         linkGnu(conf, target)

@@ -113,11 +113,22 @@ proc toTriple*(
   arch & "-" & vendor & "-" & osPart
 
 proc toTriple*(conf: ConfigRef): string =
+  # On a Windows host, `--os:standalone` still targets the native mingw/PE
+  # toolchain (see lllink), so it needs a mingw triple - the generic
+  # `unknown` triple would make LLVM emit ELF objects (bug: barebone.nim).
+  let targetOS = if conf.target.targetOS == osStandalone and defined(windows): osWindows
+    else: conf.target.targetOS
+  let target = if targetOS != conf.target.targetOS:
+      var t = conf.target
+      t.targetOS = targetOS
+      t
+    else:
+      conf.target
   toTriple(
-    conf.target,
+    target,
     abi = conf.getConfigVar("nlvm.abi", ""),
     isMingw =
-      conf.target.targetOS == osWindows and
+      targetOS == osWindows and
       conf.cCompiler in {ccGcc, ccLLVM_Gcc, ccClang},
   )
 
