@@ -57,7 +57,6 @@ tests/ccgbugs/tcodegendecllambda.nim c # Unclassified / reCodeNotFound
 tests/ccgbugs/tcvarargs.nim c # Pragmas/{.emit.} / reNimcCrash
 tests/ccgbugs/tforward_decl_only.nim c # Pragmas/{.emit.} / reNimcCrash
 tests/ccgbugs/timportc_distinct.nim c # Unclassified / reCodeNotFound
-tests/ccgbugs/timportc_field_init.nim c # LLVM IR / reNimcCrash
 tests/ccgbugs/tmangle_field.nim c # Pragmas/{.emit.} / reNimcCrash
 tests/ccgbugs/tmissingvolatile.nim c # Unclassified / reCodeNotFound
 tests/ccgbugs/tnoalias.nim c # Unclassified / reCodeNotFound

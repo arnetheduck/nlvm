@@ -83,14 +83,8 @@ tests/assert/tassert_c.nim c -d:nimPreviewSlimSystem --stackTrace:on --excessive
 tests/async/t23212.nim c  --mm:yrc # Unclassified / reExeNotFound
 tests/async/t23615.nim c  --mm:yrc # Unclassified / reExeNotFound
 tests/async/t6846.nim c  --mm:yrc # Compiler/error / reExitcodesDiffer
-tests/async/tasyncawait.nim c  --mm:yrc # Compiler/error / reExitcodesDiffer
 tests/async/tasyncclosestall.nim c  --mm:yrc # Compiler/error / reExitcodesDiffer
-tests/async/tasyncdial.nim c  --mm:yrc # Compiler/error / reExitcodesDiffer
-tests/async/tasynceagain.nim c  --mm:yrc # Compiler/error / reExitcodesDiffer
 tests/async/tasync_gcsafe.nim c  --mm:yrc # Unclassified / reExeNotFound
-tests/async/tasyncnetudp.nim c  --mm:yrc # Compiler/error / reExitcodesDiffer
-tests/async/tasyncRecvLine.nim c  --mm:yrc # Compiler/error / reExitcodesDiffer
-tests/async/tasyncsend4757.nim c  --mm:yrc # Compiler/error / reExitcodesDiffer
 tests/async/tasyncssl.nim c  --mm:yrc # Unclassified / reExitcodesDiffer
 tests/async/tasync_traceback2.nim c  --mm:yrc # Unclassified / reExitcodesDiffer
 tests/async/tasync_traceback.nim c  --mm:yrc # Unclassified / reExitcodesDiffer
@@ -148,7 +142,6 @@ tests/ccgbugs/tcodegendecllambda.nim c # Unclassified / reCodeNotFound
 tests/ccgbugs/tcvarargs.nim c # Pragmas/{.emit.} / reNimcCrash
 tests/ccgbugs/tforward_decl_only.nim c # Pragmas/{.emit.} / reNimcCrash
 tests/ccgbugs/timportc_distinct.nim c # Unclassified / reCodeNotFound
-tests/ccgbugs/timportc_field_init.nim c # LLVM IR / reNimcCrash
 tests/ccgbugs/tmangle_field.nim c # Pragmas/{.emit.} / reNimcCrash
 tests/ccgbugs/tmissingvolatile.nim c # Unclassified / reCodeNotFound
 tests/ccgbugs/tnoalias.nim c # Unclassified / reCodeNotFound
@@ -463,6 +456,7 @@ tests/ic/tvolatileglobal_temp.nim c # Compiler/error / reNimcCrash
 tests/iter/t25287.nim c --mm:orc # Unclassified / reCodeNotFound
 tests/iter/t25287.nim c --mm:refc # Unclassified / reCodeNotFound
 tests/iter/tclosureiter_objupconv_methodawait.nim c # Unclassified / reExeNotFound
+tests/iter/tshallowcopy_closures.nim c --mm:refc # Unclassified / reCodeNotFound
 tests/js/tcastfloatbits.nim c  -d:release --jsbigint64:off # Assertion / reExitcodesDiffer
 tests/js/tcastfloatbits.nim c  -d:release --jsbigint64:on # Assertion / reExitcodesDiffer
 tests/let/timportc.nim c # Pragmas/{.emit.} / reNimcCrash
@@ -512,15 +506,7 @@ tests/pragmas/tpush.nim c # Compiler/error / reExitcodesDiffer
 tests/realtimeGC/tmain.nim c # Unclassified / reExitcodesDiffer
 tests/stdlib/t15663.nim c # Unclassified / reExeNotFound
 tests/stdlib/t26874.nim c # Unclassified / reExeNotFound
-tests/stdlib/tasynchttpserver_maxbody.nim c --mm:arc # Compiler/error / reExitcodesDiffer
-tests/stdlib/tasynchttpserver_maxbody.nim c --mm:refc # Compiler/error / reExitcodesDiffer
 tests/stdlib/tasynchttpserver.nim c # Unclassified / reExeNotFound
-tests/stdlib/tasynchttpserver_readtimeout.nim c --mm:arc # Compiler/error / reExitcodesDiffer
-tests/stdlib/tasynchttpserver_readtimeout.nim c --mm:refc # Compiler/error / reExitcodesDiffer
-tests/stdlib/tasynchttpserver_smuggling.nim c --mm:arc # Compiler/error / reExitcodesDiffer
-tests/stdlib/tasynchttpserver_smuggling.nim c --mm:refc # Compiler/error / reExitcodesDiffer
-tests/stdlib/tasynchttpserver_transferencoding.nim c --mm:arc # Compiler/error / reExitcodesDiffer
-tests/stdlib/tasynchttpserver_transferencoding.nim c --mm:refc # Compiler/error / reExitcodesDiffer
 tests/stdlib/tasyncnet_ssl.nim c -d:ssl # Unclassified / reExitcodesDiffer
 tests/stdlib/tencodings.nim c --mm:orc # Compiler/error / reExitcodesDiffer
 tests/stdlib/tencodings.nim c --mm:orc --strings:sso # Compiler/internal / reNimcCrash
@@ -529,19 +515,7 @@ tests/stdlib/tfdleak_multiple.nim c # Compiler/error / reExitcodesDiffer
 tests/stdlib/tfdleak.nim c # Compiler/error / reNimcCrash
 tests/stdlib/tfdleak.nim c -d:nimInheritHandles # Compiler/error / reNimcCrash
 tests/stdlib/tfdleak.nim c --mm:refc # Compiler/error / reNimcCrash
-tests/stdlib/thttpclient_1xx.nim c --mm:arc # Compiler/error / reExitcodesDiffer
-tests/stdlib/thttpclient_1xx.nim c --mm:refc # Compiler/error / reExitcodesDiffer
-tests/stdlib/thttpclient_chunksize.nim c --mm:arc # Compiler/error / reExitcodesDiffer
-tests/stdlib/thttpclient_chunksize.nim c --mm:refc # Compiler/error / reExitcodesDiffer
-tests/stdlib/thttpclient_crlf.nim c --mm:arc # Compiler/error / reExitcodesDiffer
-tests/stdlib/thttpclient_crlf.nim c --mm:refc # Compiler/error / reExitcodesDiffer
-tests/stdlib/thttpclient_maxbody.nim c --mm:arc # Compiler/error / reExitcodesDiffer
-tests/stdlib/thttpclient_maxbody.nim c --mm:refc # Compiler/error / reExitcodesDiffer
 tests/stdlib/thttpclient.nim c # Unclassified / reExeNotFound
-tests/stdlib/thttpclient_obsfold.nim c --mm:arc # Compiler/error / reExitcodesDiffer
-tests/stdlib/thttpclient_obsfold.nim c --mm:refc # Compiler/error / reExitcodesDiffer
-tests/stdlib/thttpclient_redirect.nim c --mm:arc # Compiler/error / reExitcodesDiffer
-tests/stdlib/thttpclient_redirect.nim c --mm:refc # Compiler/error / reExitcodesDiffer
 tests/stdlib/thttpclient_standalone.nim c # Unclassified / reExeNotFound
 tests/stdlib/tjsonexternproc.nim c # Unclassified / reOutputsDiffer
 tests/stdlib/tjsonmacro.nim c --mm:orc # Unclassified / reOutputsDiffer

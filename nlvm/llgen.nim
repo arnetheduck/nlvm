@@ -3775,11 +3775,12 @@ proc callCompilerProc(
   let (f, fty) =
     if lfDynamicLib in sym.loc.flags:
       # dynlib proc: `f0` is a function-pointer global; load the bound pointer
-      # and use the proc's real function type
-      (
-        g.b.buildLoad2(g.ptrTy, f0, g.nn("dynlib.cp.load")),
-        g.llProcType(sym.typ, foreign = isForeignProc(sym)),
-      )
+      # and use the proc's real function type. Unlike `genCall`, the arguments
+      # to `callCompilerProc` are emitted by internal call sites using the
+      # declared (Nim) parameter types, so the call type must NOT apply the
+      # C-ABI integer promotion widening - doing so desynchronises the
+      # declared signature from the passed arguments (bad-signature assertion).
+      (g.b.buildLoad2(g.ptrTy, f0, g.nn("dynlib.cp.load")), g.llProcType(sym.typ))
     else:
       (f0, f0.globalGetValueType())
 
@@ -11364,21 +11365,34 @@ proc genMain(g: LLGen) =
         discard g.b.buildRet(ret)
       else:
         # A standalone `_start` must terminate via exit(): falling off the
-        # end leaves a garbage process exit status.
+        # end leaves a garbage process exit status. In reality, it should exit
+        # via a system call so that it doesn't depend on C to provide exit - hm.
         if isEntryPoint:
           let pr = g.m.getNamedGlobal("nim_program_result")
-          let code =
-            if pr != nil:
-              g.buildTruncOrExt(
-                g.b.buildLoad2(pr.globalGetValueType(), pr), g.cintTy, true
-              )
-            else:
-              g.constCInt(0)
+
+          # "exit" / "rawQuit" parameter types are a bit all over the place
+          # depending on platform - in reality, we should be using a syscall for
+          # this but then it starts depending on the OS, how it should be done
           var exitFn = g.m.getNamedFunction("exit")
           if exitFn == nil:
             exitFn = g.m.addFunction("exit", llvm.functionType(g.voidTy, [g.cintTy]))
-          discard g.b.buildCall2(exitFn.globalGetValueType(), exitFn, [code], "")
-        discard g.b.buildRetVoid()
+            exitFn.addFuncAttribute(g.attrNoReturn)
+
+          let
+            exitFnTy = exitFn.globalGetValueType()
+            codeTy = exitFnTy.getParamTypes()[0]
+            code =
+              if pr != nil:
+                g.buildTruncOrExt(
+                  g.b.buildLoad2(pr.globalGetValueType(), pr), codeTy, true
+                )
+              else:
+                codeTy.constInt(0, llvm.False)
+
+          discard g.b.buildCall2(exitFnTy, exitFn, [code], "")
+          discard g.b.buildUnreachable()
+        else:
+          discard g.b.buildRetVoid()
 
     if g.d != nil:
       let dl = g.lc.dIBuilderCreateDebugLocation(1, 1, f.ds, nil)
