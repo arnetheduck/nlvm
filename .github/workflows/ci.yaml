@@ -106,11 +106,6 @@ jobs:
           echo "LLVM_COMMIT=$(cd llvm/llvm-project && git rev-parse --short HEAD)" >> $GITHUB_ENV
           echo "PATH=$PATH:$PWD" >> $GITHUB_ENV
           echo "STATIC_LLVM=1" >> $GITHUB_ENV
-          # The Makefile drops the Windows runtime DLLs into lib/nim/bin
-          # when building nim (see NIM_DLLS); put that dir on PATH for
-          # steps that don't go through make, and point SSL at its cacert.
-          echo "$(cygpath -w "$PWD/lib/nim/bin")" >> $GITHUB_PATH
-          echo "SSL_CERT_FILE=$(cygpath -w "$PWD/lib/nim/bin/cacert.pem")" >> $GITHUB_ENV
 
       # Cache the zip the Makefile downloads (lib/nim/dist/dlls.zip);
       # the Makefile itself downloads and extracts it into lib/nim/bin
