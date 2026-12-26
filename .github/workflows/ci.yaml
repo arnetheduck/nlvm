@@ -86,12 +86,12 @@ jobs:
             tar
             unzip
             zip
+            curl
           pacboy: >-
             clang:p
             lld:p
             cmake:p
             ninja:p
-            curl:p # used by the Makefile to fetch dlls.zip when building nim
       - uses: actions/checkout@v7
         with:
           submodules: recursive
