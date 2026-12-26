@@ -131,7 +131,9 @@ run-testament-noskip: $(NLVMR) lib/nim/testament/testament$(EXE)
 
 # Cross-compiled test runs: nlvmr builds for the target, testament locates the
 # artifact via --os (extension) and runs it through --exec (wine / wasmtime).
-# Results go to a separate dir so host-test results stay intact.
+# Results go to a separate dir so host-test results stay intact; the nimcache
+# base is derived from it too, so parallel update-skipped* runs never share
+# folders (the per-test cache key doesn't include --os/--cpu).
 TESTAMENT_BASE := --megatest:off --targets:c "--nim:../../nlvm/nlvmr"
 
 # Run testament for a cross target: $(1)=os $(2)=cpu $(3)=exec runner
@@ -139,7 +141,7 @@ TESTAMENT_BASE := --megatest:off --targets:c "--nim:../../nlvm/nlvmr"
 # Prefix the call with a literal '-' where failing tests must not abort the
 # target (update-skipped-* deliberately run the whole suite).
 define run-cross-testament
-	cd lib/nim; time testament/testament $(TESTAMENT_BASE) --os:$(1) --cpu:$(2) --exec:$(3) --resultsDir:$(4) $(5) all
+	cd lib/nim; time testament/testament $(TESTAMENT_BASE) --os:$(1) --cpu:$(2) --exec:$(3) --resultsDir:$(4) --nimcacheBase:nimcache-$(4) $(5) all
 endef
 
 # Rewrite a results dir into a skipped-tests file: drop reSuccess/reDisabled,
@@ -183,6 +185,11 @@ update-skipped-wine: $(NLVMR) lib/nim/testament/testament$(EXE) wine-no-crash-di
 update-skipped-wasi: $(NLVMR) lib/nim/testament/testament$(EXE)
 	-$(call run-cross-testament,wasip1,wasm32,wasmtime,testresults-wasi,)
 	@-$(call classify-to-skipped,lib/nim/testresults-wasi,skipped-tests-wasi.txt)
+
+# Refresh every skip list; `make -j3 update-skipped-all` runs the three in
+# parallel (safe: disjoint results/nimcache dirs).
+.PHONY: update-skipped-all
+update-skipped-all: update-skipped update-skipped-wine update-skipped-wasi
 
 .PHONY: badeggs.json
 badeggs.json:
