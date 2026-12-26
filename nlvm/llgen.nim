@@ -799,8 +799,16 @@ proc constCInt(g: LLGen, val: cint): llvm.ValueRef =
   g.cintTy.constInt(cast[cuint](val).culonglong, llvm.False)
 
 proc constNimInt(g: LLGen, val: int64): llvm.ValueRef =
-  # int64 because we could compile 64-bit programs on 32-bit
-  g.primitives[tyInt].constInt(cast[uint64](val).culonglong, llvm.False)
+  # int64 because we could compile 64-bit programs on 32-bit. The value is
+  # truncated to the target's int width, so host-side sentinels like low(int)
+  # (e.g. seqShallowFlag) map onto the target's low(int) bit pattern.
+  let intBits = g.config.target.intSize * 8
+  let v =
+    if intBits >= 64:
+      cast[uint64](val)
+    else:
+      cast[uint64](val) and ((1'u64 shl intBits) - 1)
+  g.primitives[tyInt].constInt(v.culonglong, llvm.False)
 
 proc constNimInt(g: LLGen, val: Int128): llvm.ValueRef =
   g.constNimInt(val.toInt64())
@@ -1158,10 +1166,30 @@ proc isInvalidReturnType(g: LLGen, rettype: PType): bool =
       # cgen doesn't support returning any arrays by value - we'll avoid it
       # for arrays  of ref etc but value arrays will hopefully be fine
       # TODO this looks wrong, but let's follow the cgen for now
+      # NimStringV2 is the object representation of `string`, but the magic
+      # "NewString"/"NewStringOfCap", makes call sites see the builtin `string`
+      # (tyString, handled below) while the callee definitions are declared with
+      # NimStringV2 (tyObject). Both sides must agree on the sret convention, so
+      # the object form of the string representation is an invalid return type
+      # as well.
       g.isLargeType(g.llType(t)) or containsGarbageCollectedRef(t) or
-        (t.kind == tyObject and not isObjLackingTypeField(t))
+        (t.kind == tyObject and not isObjLackingTypeField(t)) or
+        (t.kind == tyObject and t.sym != nil and t.sym.name.s == "NimStringV2")
     else:
-      g.isLargeType(g.llType(t)) and (tfByCopy notin rettype.flags)
+      # With the destructor-based MM, `string`/`seq` not "large" by
+      # isLargeType's >2-pointer rule, so they would be returned by value.
+      # But a raising proc can leave a partially built string/seq in its result
+      # slot: with the hidden pointer (sret) convention the value is built
+      # directly in caller-owned storage, where the frontend's injected
+      # destructor calls already register its destruction on the exception path
+      # - so unwinding frees it. Returned by value, the partial value dies in
+      # the callee's frame.
+      (
+        (
+          t.kind in {tyString, tySequence} and
+          optSeqDestructors in g.config.globalOptions
+        ) or g.isLargeType(g.llType(t))
+      ) and (tfByCopy notin rettype.flags)
 
 proc llSizeBytes(g: LLGen, t: llvm.TypeRef): int64 =
   int64(sizeOfXTypeInBits(g.m.getModuleDataLayout(), t)) div 8
@@ -3460,17 +3488,31 @@ proc llPassAsPtr(g: LLGen, s: PSym, retType: PType): bool =
     else:
       false
 
-proc llProcParamType(g: LLGen, s: PSym, retType: PType): llvm.TypeRef =
+proc isForeignProc(s: PSym): bool =
+  lfDynamicLib in s.loc.flags or sfImportc in s.flags or lfNoDecl in s.loc.flags
+
+proc llProcParamType(g: LLGen, s: PSym, retType: PType, foreign = false): llvm.TypeRef =
   if g.llPassAsPtr(s, retType):
     g.ptrTy # g.llType(s.typ).pointerType
   else:
-    g.llType(s.typ)
+    let t = g.llType(s.typ)
+    # In the C ABI, integer arguments smaller than `int` are promoted to
+    # `int` (and enums are passed as `int`); only widen the declared
+    # parameter type for foreign procs so the caller zeroes the upper
+    # bits of the register.
+    if foreign and t.getTypeKind() == llvm.IntegerTypeKind and t.getIntTypeWidth() < 32 and
+        s.typ.skipTypes({tyVar, tyLent, tySink}).kind notin {tyBool, tyChar}:
+      llvm.intTypeInContext(g.lc, 32)
+    else:
+      t
 
 proc paramStorageLoc(param: PSym): TStorageLoc =
   if param.typ.skipTypes({tyVar, tyTypeDesc, tyLent}).kind notin
       {tyArray, tyOpenArray, tyUncheckedArray, tyVarargs}: OnStack else: OnUnknown
 
-proc llProcType(g: LLGen, typ: PType, closure = false, sret = true): llvm.TypeRef =
+proc llProcType(
+    g: LLGen, typ: PType, closure = false, sret = true, foreign = false
+): llvm.TypeRef =
   var
     retType =
       if typ[0] == nil:
@@ -3506,7 +3548,7 @@ proc llProcType(g: LLGen, typ: PType, closure = false, sret = true): llvm.TypeRe
       argTypes.add(g.ptrTy)
       argTypes.add(g.intTy)
     else:
-      let at = g.llProcParamType(param.sym, typ[0])
+      let at = g.llProcParamType(param.sym, typ[0], foreign)
       argTypes.add(at)
 
   if closure:
@@ -3734,9 +3776,25 @@ proc callCompilerProc(
     if lfDynamicLib in sym.loc.flags:
       # dynlib proc: `f0` is a function-pointer global; load the bound pointer
       # and use the proc's real function type
-      (g.b.buildLoad2(g.ptrTy, f0, g.nn("dynlib.cp.load")), g.llProcType(sym.typ))
+      (
+        g.b.buildLoad2(g.ptrTy, f0, g.nn("dynlib.cp.load")),
+        g.llProcType(sym.typ, foreign = isForeignProc(sym)),
+      )
     else:
       (f0, f0.globalGetValueType())
+
+  # bug #25919 follow-through: compiler procs whose result uses the sret
+  # convention (string/seq on 64-bit targets, see `isInvalidReturnType`) take
+  # the hidden result pointer as their first argument and return void - pass
+  # a fresh zeroed slot for it and load the result back out of the slot.
+  var resSlot: llvm.ValueRef = nil
+  var allArgs: seq[llvm.ValueRef] = @[]
+  if sym.typ[0] != nil and g.isInvalidReturnType(sym.typ[0]) and
+      fty.getReturnType().getTypeKind() == llvm.VoidTypeKind:
+    resSlot = g.localAlloca(sym.typ[0], "cp.res." & name, init = true)
+    allArgs.add(resSlot)
+  for a in args:
+    allArgs.add(a)
 
   if noInvoke or g.f.nestedTryStmts.len == 0:
     let
@@ -3746,19 +3804,24 @@ proc callCompilerProc(
         else:
           name
 
-      ret = g.b.buildCall2(fty, f, args, name)
+      ret = g.b.buildCall2(fty, f, allArgs, name)
     if noReturn:
       discard g.b.buildUnreachable()
       g.b.positionBuilderAtEnd(g.getDeadBlock())
+    if resSlot != nil and not noReturn:
+      return g.b.buildLoad2(g.llType(sym.typ[0]), resSlot, g.nn("cp.res.load"))
     ret
   elif noReturn:
     let ret = g.buildCallOrInvokeBr(
-      fty, f, g.getUnreachableBlock(), args, g.nn("call.cp." & name)
+      fty, f, g.getUnreachableBlock(), allArgs, g.nn("call.cp." & name)
     )
     g.b.positionBuilderAtEnd(g.getDeadBlock())
     ret
   else:
-    g.buildCallOrInvoke(fty, f, args, g.nn("call.cp." & name))
+    let ret = g.buildCallOrInvoke(fty, f, allArgs, g.nn("call.cp." & name))
+    if resSlot != nil:
+      return g.b.buildLoad2(g.llType(sym.typ[0]), resSlot, g.nn("cp.res.load"))
+    ret
 
 proc callBSwap(g: LLGen, v: llvm.ValueRef, n: cuint): llvm.ValueRef =
   let
@@ -4895,7 +4958,9 @@ proc addNimFunction(g: LLGen, sym: PSym): llvm.ValueRef =
     name = g.llName(sym)
     typ = sym.typ.skipTypes(abstractInst)
     cRet = g.usesCStructReturn(sym, typ)
-    ty = g.llProcType(typ, typ.callConv == ccClosure, sret = not cRet)
+    ty = g.llProcType(
+      typ, typ.callConv == ccClosure, sret = not cRet, foreign = isForeignProc(sym)
+    )
 
     f = g.addNimFunction(name, ty)
 
@@ -5040,7 +5105,7 @@ proc genFunction(g: LLGen, s: PSym): LLValue =
     let
       name = g.llName(s)
       typ = s.typ.skipTypes(abstractInst)
-      ty = g.llProcType(typ, typ.callConv == ccClosure)
+      ty = g.llProcType(typ, typ.callConv == ccClosure, foreign = isForeignProc(s))
     return g.refFunction(g.symbols[s.id], name, ty)
 
   fillLocOf(s, locProc, s.ast[namePos], OnStack)
@@ -6138,7 +6203,9 @@ proc genCall(g: LLGen, le, n: PNode, load: bool, dest: LLValue): LLValue =
     ftyp = nf.typ.skipTypes(abstractInstOwned)
     fx = g.genNode(nf, true).v
     cRet = nf.kind == nkSym and g.usesCStructReturn(nf.sym, ftyp)
-    fty = g.llProcType(ftyp, sret = not cRet)
+    fty = g.llProcType(
+      ftyp, sret = not cRet, foreign = nf.kind == nkSym and isForeignProc(nf.sym)
+    )
     retArgType =
       if ftyp[0] == nil:
         g.voidTy
@@ -6641,13 +6708,14 @@ proc genFakeConstInitializerFields(
     ty: llvm.TypeRef,
     constr: PNode,
     v: LLValue,
+    union = false,
 ) =
   if n == nil:
     return
   case n.kind
   of nkRecList:
     for child in n:
-      g.genFakeConstInitializerFields(mapper, child, ty, constr, v)
+      g.genFakeConstInitializerFields(mapper, child, ty, constr, v, union)
   of nkRecCase:
     var branchOrd = Zero
     if constr != nil:
@@ -6690,7 +6758,14 @@ proc genFakeConstInitializerFields(
     if field.typ.isEmptyType():
       return
 
-    let element = g.addField(mapper, g.llType(field.typ), field)
+    # Unions are laid out as a single blob element (see unionStore): all
+    # members live at index 0, so GEPing with the mapper's advancing
+    # index would go out of bounds (bug: timportc_field_init.nim).
+    let element =
+      if union:
+        0
+      else:
+        g.addField(mapper, g.llType(field.typ), field)
 
     # TODO This will result in out-of-order execution of the init funcs - not
     #      ideal but...
@@ -6732,7 +6807,7 @@ proc genFakeConstInitializer(g: LLGen, typ: PType, constr: PNode, v: LLValue) =
     elif typ.hasMTypeField: # Skip m_type in inheritable root object
       discard g.addField(mapper, g.ptrTy, int(g.ptrBits div 8), int(g.ptrBits div 8))
 
-    g.genFakeConstInitializerFields(mapper, typ.n, ty, constr, v)
+    g.genFakeConstInitializerFields(mapper, typ.n, ty, constr, v, tfUnion in typ.flags)
   of tyTuple:
     let ty = g.llType(typ)
     var mapper = FieldMapper(packed: tfPacked in typ.flags)
@@ -9930,7 +10005,16 @@ proc genNodeChckRange(g: LLGen, n: PNode, load: bool): LLValue =
     let
       bx = g.genNode(n[1], true).v
       cx = g.genNode(n[2], true).v
-    if n0t.kind in {tyUInt, tyUInt64}:
+    # Match the C backend (ccgexprs.genRangeChck): the unsigned
+    # upper-bound-only check applies only when the source type itself
+    # is `uint`/`uint64`. A distinct type (e.g. `SocketHandle` =
+    # `distinct uint`) falls through to the signed two-bound check
+    # below, which reinterprets the bits as signed -- so
+    # `INVALID_SOCKET.AsyncFD` (`not 0'u64` -> `distinct int`) passes,
+    # as it does with the C backend. Using the distinct-stripped
+    # `n0t` here made every such conversion fail (and, before that,
+    # the bound was truncated to the source width).
+    if n[0].typ.kind in {tyUInt, tyUInt64}:
       let
         a = g.buildTruncOrExt(axl, g.primitives[tyUInt64], n[0].typ)
         c = g.buildTruncOrExt(cx, ax.v.typeOfX, n[2].typ)
@@ -10221,9 +10305,19 @@ proc genNodeConstDef(g: LLGen, n: PNode) =
 
 proc getPersonalityFn(g: LLGen): ValueRef =
   if g.personalityFn.isNil:
-    let sym = g.graph.getCompilerProc("nlvmEHPersonality")
+    # On Windows targets the exception table (.xdata) handler is invoked by the
+    # OS with the SEH handler ABI, so we register a thin wrapper that bridges to
+    # libunwind's `_GCC_specific_handler` (which in turn calls the Itanium
+    # personality). Everywhere else libunwind drives the unwind and calls the
+    # Itanium personality directly.
+    let persName =
+      if g.config.target.targetOS == osWindows:
+        "nlvmSEHHandler"
+      else:
+        "nlvmEHPersonality"
+    let sym = g.graph.getCompilerProc(persName)
     if sym == nil:
-      g.config.internalError("compiler proc not found: nlvmEHPersonality")
+      g.config.internalError("compiler proc not found: " & persName)
 
     g.personalityFn = g.genFunctionWithBody(sym).v
 
@@ -11269,6 +11363,21 @@ proc genMain(g: LLGen) =
             g.constCInt(0)
         discard g.b.buildRet(ret)
       else:
+        # A standalone `_start` must terminate via exit(): falling off the
+        # end leaves a garbage process exit status.
+        if isEntryPoint:
+          let pr = g.m.getNamedGlobal("nim_program_result")
+          let code =
+            if pr != nil:
+              g.buildTruncOrExt(
+                g.b.buildLoad2(pr.globalGetValueType(), pr), g.cintTy, true
+              )
+            else:
+              g.constCInt(0)
+          var exitFn = g.m.getNamedFunction("exit")
+          if exitFn == nil:
+            exitFn = g.m.addFunction("exit", llvm.functionType(g.voidTy, [g.cintTy]))
+          discard g.b.buildCall2(exitFn.globalGetValueType(), exitFn, [code], "")
         discard g.b.buildRetVoid()
 
     if g.d != nil:

@@ -409,8 +409,7 @@ proc nlvmBeginCatch(unwindArg: pointer) {.compilerproc.} =
     # exception) so that `pushCurrentException`/`popCurrentException` in the
     # closure iterator transform see the right `up` (#26291). It must be done
     # before the workaround below nils out the closure exception.
-    if not exceptionHeader.nimException.isNil and
-        exceptionHeader.nimException.up.isNil and
+    if not exceptionHeader.nimException.isNil and exceptionHeader.nimException.up.isNil and
         not ehGlobals.closureException.isNil:
       exceptionHeader.nimException.up = ehGlobals.closureException
     ehGlobals.closureException = nil # Just in case, see workaround notes
@@ -688,7 +687,7 @@ proc nlvmEHPersonality(
     exceptionClass: uint64,
     unwindException: ptr UnwindException,
     ctx: UnwindContext,
-): UnwindReasonCode {.compilerproc.} =
+): UnwindReasonCode {.cdecl, compilerproc.} =
   ## Personality function called whenever the exception handling stack is being
   ## examined by libunwind
   if version != 1 or unwindException.isNil() or ctx.isNil():
@@ -737,6 +736,20 @@ proc nlvmEHPersonality(
         results.reason
   else:
     URC_FATAL_PHASE1_ERROR
+
+when defined(windows):
+  proc nlvmSEHHandler(
+      exceptionRecord, establisherFrame, contextRecord, dispatcherContext: pointer
+  ): cint {.compilerproc.} =
+    ## The function registered as the Win64 SEH handler in the `.xdata` exception
+    ## table. The OS invokes it with the SEH handler ABI (4 arguments); it bridges
+    ## to libunwind's `_GCC_specific_handler`, which calls the Itanium personality
+    ## `nlvmEHPersonality` with the libunwind calling convention and drives the
+    ## phase-1 / phase-2 handler search via `RtlUnwindEx`.
+    gccSpecificHandler(
+      exceptionRecord, establisherFrame, contextRecord, dispatcherContext,
+      nlvmEHPersonality,
+    )
 
 {.pop.}
 {.pop.}

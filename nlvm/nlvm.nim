@@ -7,13 +7,10 @@ import
   llvm/llvm,
   compiler/[
     ast, cmdlinehelper, commands, condsyms, extccomp, idents, lineinfos, llstream,
-    modulegraphs, modules, msgs, options, passes, passaux, pathutils, platform,
+    modulegraphs, modules, msgs, options, passes, passaux, pathutils, pipelines,
+    platform,
   ],
   ./[llgen, lllink, llplatform]
-
-proc semanticPasses(g: ModuleGraph) =
-  registerPass g, verbosePass
-  registerPass g, semPass
 
 const
   NlvmVersion = "0.1.0"
@@ -186,16 +183,19 @@ proc commandCompile(graph: ModuleGraph) =
     conf.outFile = RelativeFile targetName
 
   extccomp.initVars(conf)
-  semanticPasses(graph)
-  registerPass(graph, llgen.llgenPass)
 
-  passes.compileProject(graph)
+  graph.customBackendOpen = llgen.llgenPass.open
+  graph.customBackendProcess = llgen.llgenPass.process
+  graph.customBackendClose = llgen.llgenPass.close
+
+  setPipeLinePass(graph, CustomPass)
+  compilePipelineProject(graph)
 
 proc commandCheck(graph: ModuleGraph) =
   graph.config.errorMax = high(int) # do not stop after first error
   defineSymbol(graph.config.symbols, "nimcheck")
-  semanticPasses(graph) # use an empty backend for semantic checking only
-  passes.compileProject(graph)
+  setPipeLinePass(graph, SemPass) # semantic checking only, no backend
+  compilePipelineProject(graph)
 
 proc interactivePasses(graph: ModuleGraph) =
   initDefines(graph.config.symbols)

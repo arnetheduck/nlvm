@@ -50,6 +50,14 @@ type
     parameter: pointer,
   ) {.cdecl.}
 
+  UnwindPersonalityFn* = proc(
+    version: cint,
+    actions: UnwindAction,
+    exceptionClass: uint64,
+    exception: ptr UnwindException,
+    ctx: UnwindContext,
+  ): UnwindReasonCode {.cdecl.}
+
   UnwindException* = object
     exceptionClass*: uint64
     exceptionCleanup*: UnwindExceptionCleanupFn
@@ -100,6 +108,12 @@ func getCFA*(ctx: UnwindContext): uint {.importc: "_Unwind_GetCFA".}
 proc getIPInfo*(
   ctx: UnwindContext, ipBefore: ptr cint
 ): uint {.importc: "_Unwind_GetIPInfo".}
+
+when defined(windows):
+  proc gccSpecificHandler*(
+    exceptionRecord, frame, context, dispatcherContext: pointer,
+    pers: UnwindPersonalityFn,
+  ): cint {.importc: "_GCC_specific_handler", cdecl.}
 
 type DwarfEhBases* = object
   tbase*: uint
