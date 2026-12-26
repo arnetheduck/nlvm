@@ -509,7 +509,7 @@ proc linkMingw(conf: ConfigRef, target: string) =
     rawMessage(conf, errGenerated, "linking failed")
     quit(1)
 
-proc linkWasm(conf: ConfigRef) =
+proc linkWasm(conf: ConfigRef, target: string) =
   # https://github.com/llvm/llvm-project/blob/llvmorg-22.1.8/clang/lib/Driver/ToolChains/WebAssembly.cpp#L82
   var args: seq[string]
 
@@ -529,14 +529,15 @@ proc linkWasm(conf: ConfigRef) =
   for opt in passLinkOptions(linkOpts):
     args.add opt
 
-  # TODO investigate mingw vs wasm lookup paths - it seems that clang does not
-  #      autodetect sysroot from clang binary location on wasm
+  # clang does not autodetect the sysroot for wasm - instead, it needs an
+  # explicit `--sysroot`, which callBuiltinClang supplies. Ask the driver for
+  # the resulting library search paths rather than hardcoding them.
   let
     sysroot = getAppDir().parentDir
     syslib = sysroot / "lib" / "wasm32-wasip1"
-  args.add [
-    "-L" & sysroot / "lib/clang" / $LLVMMaj / "lib/wasm32-unknown-wasip1", "-L" & syslib
-  ]
+    filePaths = conf.printSearchDirs(target)
+
+  args.add filePaths.mapIt("-L" & it)
 
   let isCommand =
     if "-mexec-model=command" in linkOpts:
@@ -684,7 +685,17 @@ proc callBuiltinClang*(
   if triple.len > 0:
     cmd.add ["--target=" & triple]
 
-  if triple.startsWith("wasm32"):
+  # The target may also arrive via params (e.g. `nlvm cc --target=...`), in
+  # which case `triple` is empty, so check both. clang does not autodetect a
+  # sysroot for wasm, so supply one when building for it; respect an explicit
+  # --sysroot in params if the caller already gave one.
+  var isWasm = triple.startsWith("wasm32")
+  if not isWasm:
+    for p in params:
+      if p.startsWith("--target=wasm32"):
+        isWasm = true
+        break
+  if isWasm and not params.anyIt(it.startsWith("--sysroot")):
     let sysroot = getAppDir().parentDir
     if dirExists(sysroot / "include/wasm32-wasip1"):
       cmd.add ["--sysroot=" & sysroot]
@@ -692,7 +703,9 @@ proc callBuiltinClang*(
   # On windows, we'll follow llvm-mingw defaults:
   # https://github.com/mstorsjo/llvm-mingw/blob/master/wrappers/mingw32-common.cfg
   if conf.target.targetOS == osWindows:
-    cmd.add ["-rtlib=compiler-rt", "-unwindlib=libunwind", "-fuse-ld=lld"]
+    cmd.add [
+      "-rtlib=compiler-rt", "-unwindlib=libunwind", "-stdlib=libc++", "-fuse-ld=lld"
+    ]
 
   cmd.add params
   rawMessage(conf, hintCC, cmd.mapIt(it.quoteShell).join(" "))
@@ -729,7 +742,7 @@ proc lllink*(conf: ConfigRef, target: string) =
     conf.globalOptions.excl optNoLinking
 
     if conf.target.targetCPU == cpuWasm32:
-      linkWasm(conf)
+      linkWasm(conf, target)
       return
 
     if conf.cCompiler in {ccGcc, ccLLVM_Gcc, ccCLang}:

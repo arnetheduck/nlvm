@@ -91,6 +91,7 @@ jobs:
             lld:p
             cmake:p
             ninja:p
+            curl:p # used by the Makefile to fetch dlls.zip when building nim
       - uses: actions/checkout@v7
         with:
           submodules: recursive
@@ -105,29 +106,21 @@ jobs:
           echo "LLVM_COMMIT=$(cd llvm/llvm-project && git rev-parse --short HEAD)" >> $GITHUB_ENV
           echo "PATH=$PATH:$PWD" >> $GITHUB_ENV
           echo "STATIC_LLVM=1" >> $GITHUB_ENV
+          # The Makefile drops the Windows runtime DLLs into lib/nim/bin
+          # when building nim (see NIM_DLLS); put that dir on PATH for
+          # steps that don't go through make, and point SSL at its cacert.
+          echo "$(cygpath -w "$PWD/lib/nim/bin")" >> $GITHUB_PATH
+          echo "SSL_CERT_FILE=$(cygpath -w "$PWD/lib/nim/bin/cacert.pem")" >> $GITHUB_ENV
 
+      # Cache the zip the Makefile downloads (lib/nim/dist/dlls.zip);
+      # the Makefile itself downloads and extracts it into lib/nim/bin
+      # as a prerequisite of `make prepare-nim`.
       - name: Cache Nim DLLs (Windows)
-        if: runner.os == 'Windows'
         uses: actions/cache@v6
         id: cache-nim-dlls
         with:
-          path: nim-dlls.zip
+          path: lib/nim/dist/dlls.zip
           key: nim-dlls-${{ runner.os }}
-
-      - name: Download Nim DLLs (Windows)
-        if: runner.os == 'Windows' && steps.cache-nim-dlls.outputs.cache-hit != 'true'
-        shell: pwsh
-        run: |
-          Invoke-WebRequest -Uri https://nim-lang.org/download/dlls.zip -OutFile nim-dlls.zip
-
-      - name: Setup Nim DLLs (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          Expand-Archive -Path nim-dlls.zip -DestinationPath nim-dlls -Force
-          Copy-Item -Path nim-dlls\* -Destination "$Env:GITHUB_WORKSPACE\lib\nim" -Recurse -Force
-          echo "$Env:GITHUB_WORKSPACE\nim-dlls" >> $Env:GITHUB_PATH
-          echo "SSL_CERT_FILE=$Env:GITHUB_WORKSPACE\nim-dlls\cacert.pem" >> $Env:GITHUB_ENV
 
       - name: Cache LLVM
         id: cache-llvm

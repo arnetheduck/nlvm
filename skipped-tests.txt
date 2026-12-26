@@ -1,7 +1,5 @@
 tests/align/talign.nim c --mm:orc # Unclassified / reCodeNotFound
 tests/align/talign.nim c --mm:refc -d:useGcAssert -d:useSysAssert # Unclassified / reCodeNotFound
-tests/arc/t25919.nim c --mm:arc # Unclassified / reOutputsDiffer
-tests/arc/t25919.nim c --mm:orc # Unclassified / reOutputsDiffer
 tests/arc/t26172.nim c --mm:orc # Unclassified / reCodeNotFound
 tests/arc/tasyncleak.nim c # Memory/count / reOutputsDiffer
 tests/arc/thard_alignment.nim c # Linker / reNimcCrash
@@ -68,7 +66,6 @@ tests/ccgbugs/tobjconstr_closure_literal.nim c --mm:refc # Unclassified / reCode
 tests/ccgbugs/tprogmem.nim c # Unclassified / reCodeNotFound
 tests/ccgbugs/tunsafeaddr.nim c # Pragmas/{.emit.} / reNimcCrash
 tests/closure/ttimeinfo.nim c # Compiler/internal / reNimcCrash
-tests/codegen/tgenbif.nim c --genBif:on # Assertion / reExitcodesDiffer
 tests/codegen/titaniummangle.nim c --debugger:native --mangle:cpp # Unclassified / reCodeNotFound
 tests/codegen/titaniummangle.nim c --debugger:native # Unclassified / reCodeNotFound
 tests/codegen/titaniummangle_nim.nim c --debugger:native --mangle:nim # Unclassified / reCodeNotFound
@@ -144,7 +141,6 @@ tests/effects/tdiagnostic_messages.nim c # Compiler/error / reMsgsDiffer
 tests/errmsgs/t14444.nim c --hints:off # Compiler/error / reOutputsDiffer
 tests/errmsgs/t23536.nim c --stackTrace:on --excessiveStackTrace:off # Assertion / reExitcodesDiffer
 tests/errmsgs/t24974.nim c # Assertion / reOutputsDiffer
-tests/errmsgs/t8799.nim c # Compiler/error / reMsgsDiffer
 tests/errmsgs/tcall_with_default_arg.nim c # Compiler/error / reOutputsDiffer
 tests/errmsgs/tproper_stacktrace2.nim c --stackTrace:on # Runtime Crash / reOutputsDiffer
 tests/errmsgs/tproper_stacktrace3.nim c --stackTrace:on # Assertion / reOutputsDiffer
@@ -285,37 +281,13 @@ tests/misc/thcr_link_rename.nim c # Assertion / reExitcodesDiffer
 tests/misc/thcr_threadvars.nim c # Assertion / reExitcodesDiffer
 tests/misc/ticrun.nim c # Compiler/error / reNimcCrash
 tests/misc/tjoinable.nim c # Assertion / reExitcodesDiffer
-tests/misc/tnoforward.nim c # Compiler/error / reNimcCrash
 tests/misc/trunner.nim c # Assertion / reExitcodesDiffer
 tests/misc/trunner_special.nim c # Compiler/error / reExitcodesDiffer
 tests/misc/tsizeof3.nim c # Linker / reNimcCrash
 tests/misc/tsizeof.nim c # Pragmas/{.emit.} / reNimcCrash
 tests/misc/tstrace.nim c # Runtime Crash / reOutputsDiffer
 tests/misc/ttlsemulation.nim c -d:nimTtlsemulationCase1 --threads --tlsEmulation:on # Assertion / reExitcodesDiffer
-tests/modules/cyclic/tcyclic_a.nim c # Compiler/error / reNimcCrash
-tests/modules/cyclic/tcyclic_effects_error.nim c # Unclassified / reMsgsDiffer
-tests/modules/cyclic/tcyclic_effects.nim c # Compiler/error / reNimcCrash
-tests/modules/cyclic/tcyclic_path.nim c # Compiler/error / reNimcCrash
-tests/modules/cyclic/tcyclic_procs.nim c # Compiler/error / reNimcCrash
-tests/modules/cyclic/tcyclic_three.nim c # Compiler/error / reNimcCrash
-tests/modules/cyclic/tdeprecated_module.nim c # Compiler/error / reNimcCrash
-tests/modules/cyclic/texport.nim c # Compiler/error / reNimcCrash
-tests/modules/cyclic/tfinish_order.nim c # Compiler/error / reNimcCrash
-tests/modules/cyclic/tfrom_import_error.nim c # Unclassified / reMsgsDiffer
-tests/modules/cyclic/tfrom_import.nim c # Compiler/error / reNimcCrash
-tests/modules/cyclic/tfwd_codegen.nim c # Compiler/error / reNimcCrash
-tests/modules/cyclic/timport_as.nim c # Compiler/error / reNimcCrash
-tests/modules/cyclic/timport_forms.nim c # Compiler/error / reNimcCrash
-tests/modules/cyclic/tnested_groups.nim c --warning:ImplicitCyclicImport:on # Compiler/error / reNimcCrash
-tests/modules/cyclic/toverlap_error.nim c # Unclassified / reMsgsDiffer
-tests/modules/cyclic/tpragma_before_import.nim c --warningAsError:UnusedImport:on --warningAsError:Deprecated:on # Compiler/error / reNimcCrash
-tests/modules/cyclic/ttype_prereqs.nim c # Compiler/error / reNimcCrash
-tests/modules/cyclic/tunsound_raises.nim c # Unclassified / reMsgsDiffer
-tests/modules/cyclic/tunsound_tags.nim c # Unclassified / reMsgsDiffer
-tests/modules/cyclic/tvm_signature.nim c # Compiler/error / reNimcCrash
-tests/modules/t8665.nim c # Compiler/error / reNimcCrash
 tests/modules/tmodule_name_clashes.nim c --mm:refc # Unclassified / reCodeNotFound
-tests/modules/treorder.nim c -d:testdef # Compiler/error / reNimcCrash
 tests/newconfig/tfoo.nim c # Unclassified / reExeNotFound
 tests/nimdoc/t15916.nim c # Compiler/error / reNimcCrash
 tests/nimdoc/t17615.nim c # Unclassified / reMsgsDiffer
@@ -328,7 +300,6 @@ tests/parallel/tmissing_deepcopy.nim c --mm:refc # Unclassified / reCodeNotFound
 tests/pragmas/tbitsize.nim c # Assertion / reExitcodesDiffer
 tests/pragmas/tnoreturn.nim c --mm:refc # Unclassified / reCodeNotFound
 tests/pragmas/tpush.nim c # Compiler/error / reExitcodesDiffer
-tests/pragmas/treorder.nim c # Compiler/error / reNimcCrash
 tests/stdlib/talpineabi.nim c --mm:orc -d:checkAbi # Linker / reNimcCrash
 tests/stdlib/talpineabi.nim c --mm:orc # Linker / reNimcCrash
 tests/stdlib/talpineabi.nim c --mm:refc -d:checkAbi # Linker / reNimcCrash

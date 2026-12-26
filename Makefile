@@ -39,10 +39,34 @@ else
 	NLVMCFLAGS?=
 endif
 
+ifeq ($(OS),Windows_NT)
+
+# Without this change, compiler fails to compile testament with clang that defaults to
+# 1mb stack size (vs gcc 2mb)
+STACK_LDFLAG := --passl:-Wl,--stack,16777216
+
+# The Windows distribution ships runtime DLLs (OpenSSL, libcurl, PCRE,
+# SQLite, ...) that upstream CI drops into bin/ with
+# `7z x dist/dlls.zip -obin` before testing. Do the same when building
+# nim.exe so the compiler (and programs it builds) can find them next to
+# bin/nim.exe. pcre64.dll stands in for the flat zip's contents.
+NIM_DLLS := lib/nim/bin/pcre64.dll
+lib/nim/dist/dlls.zip:
+	mkdir -p lib/nim/dist
+	curl -L https://nim-lang.org/download/dlls.zip -o $@
+$(NIM_DLLS): lib/nim/dist/dlls.zip
+	unzip -o lib/nim/dist/dlls.zip -d lib/nim/bin
+	# unzip restores the zip's timestamps, which would re-extract every run
+	touch $@
+
+endif
+
 LIBCLANG := lib/clang/$(LLVM_MAJ)
 
-# On windows, we expect to find the nim DLL dependencies in lib/nim
-export PATH := $(PWD)/$(LLVM_OUT)/bin:$(PWD)/lib/nim:$(PATH)
+# On windows, the nim DLL dependencies (see NIM_DLLS) live in lib/nim/bin.
+# Test binaries compiled by nlvmr run from elsewhere (e.g. lib/nim/testresults),
+# so that directory must be on PATH for them to load the DLLs at runtime.
+export PATH := $(PWD)/$(LLVM_OUT)/bin:$(PWD)/lib/nim/bin:$(PWD)/lib/nim:$(PATH)
 
 .PHONY: all
 all: $(NLVMC)
@@ -70,14 +94,14 @@ lib/nim/koch$(EXE): $(LLVM_DEP)
 	CC=clang $(MAKE) -f makefile
 	cd lib/nim ; bin/nim $(NIMFLAGS) c koch
 
-$(NIMC): lib/nim/koch$(EXE) lib/nim/compiler/*.nim
-	cd lib/nim && ./koch boot $(NIMFLAGS) -d:release --passc:-fPIC --passl:-fPIC
+$(NIMC): $(NIM_DLLS) lib/nim/koch$(EXE) lib/nim/compiler/*.nim
+	cd lib/nim && ./koch boot $(NIMFLAGS) -d:release --passc:-fPIC --passl:-fPIC $(STACK_LDFLAG)
 
 $(NLVMC): $(NIMC) lib/nim/compiler/*.nim  nlvm/*.nim llvm/*.nim lib/nlvm/*
-	cd nlvm && time ../$(NIMC) $(NIMFLAGS) $(NLVMCFLAGS) c nlvm
+	cd nlvm && time ../$(NIMC) $(NIMFLAGS) $(NLVMCFLAGS) $(STACK_LDFLAG) c nlvm
 
 $(NLVMR): $(NIMC) lib/nim/compiler/*.nim  nlvm/*.nim llvm/*.nim lib/nlvm/*
-	cd nlvm && time ../$(NIMC) $(NIMFLAGS) -d:release $(NLVMCFLAGS) -o:nlvmr$(EXE) c nlvm
+	cd nlvm && time ../$(NIMC) $(NIMFLAGS) -d:release $(NLVMCFLAGS) $(STACK_LDFLAG) -o:nlvmr$(EXE) c nlvm
 
 nlvm/nlvm.ll: $(NLVMC) nlvm/*.nim llvm/*.nim lib/nlvm/*
 	cd nlvm && time ./nlvm $(NLVMFLAGS) -o:nlvm.ll $(NLVMCFLAGS) -c c nlvm
@@ -105,6 +129,40 @@ run-testament: $(NLVMR) lib/nim/testament/testament$(EXE)
 run-testament-noskip: $(NLVMR) lib/nim/testament/testament$(EXE)
 	-cd lib/nim; time testament/testament --megatest:off --targets:c "--nim:../../nlvm/nlvmr" all
 
+# Cross-compiled test runs: nlvmr builds for the target, testament locates the
+# artifact via --os (extension) and runs it through --exec (wine / wasmtime).
+# Results go to a separate dir so host-test results stay intact.
+TESTAMENT_BASE := --megatest:off --targets:c "--nim:../../nlvm/nlvmr"
+
+# Run testament for a cross target: $(1)=os $(2)=cpu $(3)=exec runner
+# $(4)=results dir under lib/nim, $(5)=extra args (e.g. --skipFrom:...).
+# Prefix the call with a literal '-' where failing tests must not abort the
+# target (update-skipped-* deliberately run the whole suite).
+define run-cross-testament
+	cd lib/nim; time testament/testament $(TESTAMENT_BASE) --os:$(1) --cpu:$(2) --exec:$(3) --resultsDir:$(4) $(5) all
+endef
+
+# Rewrite a results dir into a skipped-tests file: drop reSuccess/reDisabled,
+# classify the rest, and emit sorted "<name> # <classification> / <result>" lines.
+# $(1)=results dir under lib/nim, $(2)=output file.
+define classify-to-skipped
+	jq -s '[.[][]|select(.result != "reSuccess" and .result != "reDisabled")]' $(1)/*.json | jq -f classify-errors.jq | jq -r '.[] | "\(.name) # \(.classification) / \(.result)"' | sort > $(2)
+endef
+
+# Wine shows a crash dialog on unhandled exceptions; disable it in the prefix
+# so the automated test runs stay non-interactive. Idempotent and quiet.
+.PHONY: wine-no-crash-dialog
+wine-no-crash-dialog:
+	WINEDEBUG=-all wine reg add 'HKCU\Software\Wine\WineDbg' /v ShowCrashDialog /t REG_DWORD /d 0 /f >/dev/null 2>&1 || true
+
+.PHONY: run-testament-wine
+run-testament-wine: $(NLVMR) lib/nim/testament/testament$(EXE) wine-no-crash-dialog
+	$(call run-cross-testament,windows,amd64,wine64,testresults-win,--skipFrom:../../skipped-tests-wine.txt)
+
+.PHONY: run-testament-wasi
+run-testament-wasi: $(NLVMR) lib/nim/testament/testament$(EXE)
+	$(call run-cross-testament,wasip1,wasm32,wasmtime,testresults-wasi,--skipFrom:../../skipped-tests-wasi.txt)
+
 .PHONY: test
 test: run-testament
 	@-make stats
@@ -112,10 +170,19 @@ test: run-testament
 # Output suitable for sticking into skipped-tests.txt (with classification comments)
 # duplicate entries are merged by the classifier
 update-skipped: run-testament-noskip
-	@-jq -s '[.[][]|select(.result != "reSuccess" and .result != "reDisabled")]' lib/nim/testresults/*.json \
-	  | jq -f classify-errors.jq \
-	  | jq -r '.[] | "\(.name) # \(.classification) / \(.result)"' | sort > skipped-tests$(SKIP).txt
+	@-$(call classify-to-skipped,lib/nim/testresults,skipped-tests$(SKIP).txt)
 	@-make stats
+
+# Regenerate the cross-target skip lists (run without --skipFrom first)
+.PHONY: update-skipped-wine
+update-skipped-wine: $(NLVMR) lib/nim/testament/testament$(EXE) wine-no-crash-dialog
+	-$(call run-cross-testament,windows,amd64,wine64,testresults-win,)
+	@-$(call classify-to-skipped,lib/nim/testresults-win,skipped-tests-wine.txt)
+
+.PHONY: update-skipped-wasi
+update-skipped-wasi: $(NLVMR) lib/nim/testament/testament$(EXE)
+	-$(call run-cross-testament,wasip1,wasm32,wasmtime,testresults-wasi,)
+	@-$(call classify-to-skipped,lib/nim/testresults-wasi,skipped-tests-wasi.txt)
 
 .PHONY: badeggs.json
 badeggs.json:
@@ -135,7 +202,7 @@ self: nlvm/nlvm.self
 
 .PHONY: clean
 clean:
-	rm -rf $(NLVMC) $(NLVMR) nlvm/nlvm.ll nlvm/nlvm.self.ll nlvm/nlvm.self$(EXE) lib/nim/testresults/
+	rm -rf $(NLVMC) $(NLVMR) nlvm/nlvm.ll nlvm/nlvm.self.ll nlvm/nlvm.self$(EXE) lib/nim/testresults/ lib/nim/testresults-win/ lib/nim/testresults-wasi/
 
 # developer build - build all of llvm including tooling like IR inspectors etc
 # for the right version of LLVM

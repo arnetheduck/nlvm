@@ -799,8 +799,16 @@ proc constCInt(g: LLGen, val: cint): llvm.ValueRef =
   g.cintTy.constInt(cast[cuint](val).culonglong, llvm.False)
 
 proc constNimInt(g: LLGen, val: int64): llvm.ValueRef =
-  # int64 because we could compile 64-bit programs on 32-bit
-  g.primitives[tyInt].constInt(cast[uint64](val).culonglong, llvm.False)
+  # int64 because we could compile 64-bit programs on 32-bit. The value is
+  # truncated to the target's int width, so host-side sentinels like low(int)
+  # (e.g. seqShallowFlag) map onto the target's low(int) bit pattern.
+  let intBits = g.config.target.intSize * 8
+  let v =
+    if intBits >= 64:
+      cast[uint64](val)
+    else:
+      cast[uint64](val) and ((1'u64 shl intBits) - 1)
+  g.primitives[tyInt].constInt(v.culonglong, llvm.False)
 
 proc constNimInt(g: LLGen, val: Int128): llvm.ValueRef =
   g.constNimInt(val.toInt64())
@@ -1158,10 +1166,30 @@ proc isInvalidReturnType(g: LLGen, rettype: PType): bool =
       # cgen doesn't support returning any arrays by value - we'll avoid it
       # for arrays  of ref etc but value arrays will hopefully be fine
       # TODO this looks wrong, but let's follow the cgen for now
+      # NimStringV2 is the object representation of `string`, but the magic
+      # "NewString"/"NewStringOfCap", makes call sites see the builtin `string`
+      # (tyString, handled below) while the callee definitions are declared with
+      # NimStringV2 (tyObject). Both sides must agree on the sret convention, so
+      # the object form of the string representation is an invalid return type
+      # as well.
       g.isLargeType(g.llType(t)) or containsGarbageCollectedRef(t) or
-        (t.kind == tyObject and not isObjLackingTypeField(t))
+        (t.kind == tyObject and not isObjLackingTypeField(t)) or
+        (t.kind == tyObject and t.sym != nil and t.sym.name.s == "NimStringV2")
     else:
-      g.isLargeType(g.llType(t)) and (tfByCopy notin rettype.flags)
+      # With the destructor-based MM, `string`/`seq` not "large" by
+      # isLargeType's >2-pointer rule, so they would be returned by value.
+      # But a raising proc can leave a partially built string/seq in its result
+      # slot: with the hidden pointer (sret) convention the value is built
+      # directly in caller-owned storage, where the frontend's injected
+      # destructor calls already register its destruction on the exception path
+      # - so unwinding frees it. Returned by value, the partial value dies in
+      # the callee's frame.
+      (
+        (
+          t.kind in {tyString, tySequence} and
+          optSeqDestructors in g.config.globalOptions
+        ) or g.isLargeType(g.llType(t))
+      ) and (tfByCopy notin rettype.flags)
 
 proc llSizeBytes(g: LLGen, t: llvm.TypeRef): int64 =
   int64(sizeOfXTypeInBits(g.m.getModuleDataLayout(), t)) div 8
@@ -3738,6 +3766,19 @@ proc callCompilerProc(
     else:
       (f0, f0.globalGetValueType())
 
+  # bug #25919 follow-through: compiler procs whose result uses the sret
+  # convention (string/seq on 64-bit targets, see `isInvalidReturnType`) take
+  # the hidden result pointer as their first argument and return void - pass
+  # a fresh zeroed slot for it and load the result back out of the slot.
+  var resSlot: llvm.ValueRef = nil
+  var allArgs: seq[llvm.ValueRef] = @[]
+  if sym.typ[0] != nil and g.isInvalidReturnType(sym.typ[0]) and
+      fty.getReturnType().getTypeKind() == llvm.VoidTypeKind:
+    resSlot = g.localAlloca(sym.typ[0], "cp.res." & name, init = true)
+    allArgs.add(resSlot)
+  for a in args:
+    allArgs.add(a)
+
   if noInvoke or g.f.nestedTryStmts.len == 0:
     let
       name =
@@ -3746,19 +3787,24 @@ proc callCompilerProc(
         else:
           name
 
-      ret = g.b.buildCall2(fty, f, args, name)
+      ret = g.b.buildCall2(fty, f, allArgs, name)
     if noReturn:
       discard g.b.buildUnreachable()
       g.b.positionBuilderAtEnd(g.getDeadBlock())
+    if resSlot != nil and not noReturn:
+      return g.b.buildLoad2(g.llType(sym.typ[0]), resSlot, g.nn("cp.res.load"))
     ret
   elif noReturn:
     let ret = g.buildCallOrInvokeBr(
-      fty, f, g.getUnreachableBlock(), args, g.nn("call.cp." & name)
+      fty, f, g.getUnreachableBlock(), allArgs, g.nn("call.cp." & name)
     )
     g.b.positionBuilderAtEnd(g.getDeadBlock())
     ret
   else:
-    g.buildCallOrInvoke(fty, f, args, g.nn("call.cp." & name))
+    let ret = g.buildCallOrInvoke(fty, f, allArgs, g.nn("call.cp." & name))
+    if resSlot != nil:
+      return g.b.buildLoad2(g.llType(sym.typ[0]), resSlot, g.nn("cp.res.load"))
+    ret
 
 proc callBSwap(g: LLGen, v: llvm.ValueRef, n: cuint): llvm.ValueRef =
   let
@@ -10221,9 +10267,19 @@ proc genNodeConstDef(g: LLGen, n: PNode) =
 
 proc getPersonalityFn(g: LLGen): ValueRef =
   if g.personalityFn.isNil:
-    let sym = g.graph.getCompilerProc("nlvmEHPersonality")
+    # On Windows targets the exception table (.xdata) handler is invoked by the
+    # OS with the SEH handler ABI, so we register a thin wrapper that bridges to
+    # libunwind's `_GCC_specific_handler` (which in turn calls the Itanium
+    # personality). Everywhere else libunwind drives the unwind and calls the
+    # Itanium personality directly.
+    let persName =
+      if g.config.target.targetOS == osWindows:
+        "nlvmSEHHandler"
+      else:
+        "nlvmEHPersonality"
+    let sym = g.graph.getCompilerProc(persName)
     if sym == nil:
-      g.config.internalError("compiler proc not found: nlvmEHPersonality")
+      g.config.internalError("compiler proc not found: " & persName)
 
     g.personalityFn = g.genFunctionWithBody(sym).v
 
