@@ -396,6 +396,46 @@ proc dIBuilderCreateStructType*(
     uniqueId.cstring, uniqueId.clen,
   )
 
+proc dIBuilderCreateUnionType*(
+    d: DIBuilderRef,
+    scope: MetadataRef,
+    name: string,
+    file: MetadataRef,
+    lineNumber: cuint,
+    sizeBits: uint64,
+    alignBits: uint32,
+    flags: cuint,
+    elements: openArray[MetadataRef],
+    runtimeLang: cuint,
+    uniqueId: string,
+): MetadataRef =
+  let flags = cast[DIFlags](flags)
+  dIBuilderCreateUnionType(
+    d, scope, name.cstring, name.clen, file, lineNumber, sizeBits, alignBits, flags,
+    elements.oaAddr, elements.oaLen, runtimeLang, uniqueId.cstring, uniqueId.clen,
+  )
+
+proc dIBuilderCreateEnumerationType*(
+    d: DIBuilderRef,
+    scope: MetadataRef,
+    name: string,
+    file: MetadataRef,
+    lineNumber: cuint,
+    sizeBits: uint64,
+    alignBits: uint32,
+    elements: openArray[MetadataRef],
+    classTy: MetadataRef,
+): MetadataRef =
+  dIBuilderCreateEnumerationType(
+    d, scope, name.cstring, name.clen, file, lineNumber, sizeBits, alignBits,
+    elements.oaAddr, elements.oaLen, classTy,
+  )
+
+proc dIBuilderCreateEnumerator*(
+    d: DIBuilderRef, name: string, value: int64, isUnsigned: bool
+): MetadataRef =
+  dIBuilderCreateEnumerator(d, name.cstring, name.clen, value, isUnsigned.Bool)
+
 proc dIBuilderCreateMemberType*(
     d: DIBuilderRef,
     scope: MetadataRef,
