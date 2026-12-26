@@ -422,8 +422,7 @@ proc linkMingw(conf: ConfigRef, target: string) =
     args.add ["-e", "_start"]
 
   # Add startfiles unless requested not to
-  if "-nostdlib" notin linkOpts and "-nostartfiles" notin linkOpts and
-      not hasOwnStart:
+  if "-nostdlib" notin linkOpts and "-nostartfiles" notin linkOpts and not hasOwnStart:
     if hasMdll or isShared:
       args.add conf.printFileName("dllcrt2.o", target)
     else:
@@ -515,8 +514,7 @@ proc linkMingw(conf: ConfigRef, target: string) =
     args.add "-lkernel32"
 
   # crtend
-  if "-nostdlib" notin linkOpts and "-nostartfiles" notin linkOpts and
-      not hasOwnStart:
+  if "-nostdlib" notin linkOpts and "-nostartfiles" notin linkOpts and not hasOwnStart:
     args.add conf.printFileName("crtend.o", target)
 
   rawMessage(conf, hintLinking, args.mapIt(it.quoteShell).join(" "))

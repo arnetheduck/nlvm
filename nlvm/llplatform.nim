@@ -116,9 +116,13 @@ proc toTriple*(conf: ConfigRef): string =
   # On a Windows host, `--os:standalone` still targets the native mingw/PE
   # toolchain (see lllink), so it needs a mingw triple - the generic
   # `unknown` triple would make LLVM emit ELF objects (bug: barebone.nim).
-  let targetOS = if conf.target.targetOS == osStandalone and defined(windows): osWindows
-    else: conf.target.targetOS
-  let target = if targetOS != conf.target.targetOS:
+  let targetOS =
+    if conf.target.targetOS == osStandalone and defined(windows):
+      osWindows
+    else:
+      conf.target.targetOS
+  let target =
+    if targetOS != conf.target.targetOS:
       var t = conf.target
       t.targetOS = targetOS
       t
@@ -127,9 +131,7 @@ proc toTriple*(conf: ConfigRef): string =
   toTriple(
     target,
     abi = conf.getConfigVar("nlvm.abi", ""),
-    isMingw =
-      targetOS == osWindows and
-      conf.cCompiler in {ccGcc, ccLLVM_Gcc, ccClang},
+    isMingw = targetOS == osWindows and conf.cCompiler in {ccGcc, ccLLVM_Gcc, ccClang},
   )
 
 proc isBpfCpu*(cpu: TSystemCPU): bool =

@@ -3500,8 +3500,7 @@ proc llProcParamType(g: LLGen, s: PSym, retType: PType, foreign = false): llvm.T
     # `int` (and enums are passed as `int`); only widen the declared
     # parameter type for foreign procs so the caller zeroes the upper
     # bits of the register.
-    if foreign and t.getTypeKind() == llvm.IntegerTypeKind and
-        t.getIntTypeWidth() < 32 and
+    if foreign and t.getTypeKind() == llvm.IntegerTypeKind and t.getIntTypeWidth() < 32 and
         s.typ.skipTypes({tyVar, tyLent, tySink}).kind notin {tyBool, tyChar}:
       llvm.intTypeInContext(g.lc, 32)
     else:
@@ -3777,8 +3776,10 @@ proc callCompilerProc(
     if lfDynamicLib in sym.loc.flags:
       # dynlib proc: `f0` is a function-pointer global; load the bound pointer
       # and use the proc's real function type
-      (g.b.buildLoad2(g.ptrTy, f0, g.nn("dynlib.cp.load")),
-       g.llProcType(sym.typ, foreign = isForeignProc(sym)))
+      (
+        g.b.buildLoad2(g.ptrTy, f0, g.nn("dynlib.cp.load")),
+        g.llProcType(sym.typ, foreign = isForeignProc(sym)),
+      )
     else:
       (f0, f0.globalGetValueType())
 
@@ -4957,7 +4958,9 @@ proc addNimFunction(g: LLGen, sym: PSym): llvm.ValueRef =
     name = g.llName(sym)
     typ = sym.typ.skipTypes(abstractInst)
     cRet = g.usesCStructReturn(sym, typ)
-    ty = g.llProcType(typ, typ.callConv == ccClosure, sret = not cRet, foreign = isForeignProc(sym))
+    ty = g.llProcType(
+      typ, typ.callConv == ccClosure, sret = not cRet, foreign = isForeignProc(sym)
+    )
 
     f = g.addNimFunction(name, ty)
 
@@ -6758,7 +6761,11 @@ proc genFakeConstInitializerFields(
     # Unions are laid out as a single blob element (see unionStore): all
     # members live at index 0, so GEPing with the mapper's advancing
     # index would go out of bounds (bug: timportc_field_init.nim).
-    let element = if union: 0 else: g.addField(mapper, g.llType(field.typ), field)
+    let element =
+      if union:
+        0
+      else:
+        g.addField(mapper, g.llType(field.typ), field)
 
     # TODO This will result in out-of-order execution of the init funcs - not
     #      ideal but...
@@ -11369,9 +11376,7 @@ proc genMain(g: LLGen) =
               g.constCInt(0)
           var exitFn = g.m.getNamedFunction("exit")
           if exitFn == nil:
-            exitFn = g.m.addFunction(
-              "exit", llvm.functionType(g.voidTy, [g.cintTy])
-            )
+            exitFn = g.m.addFunction("exit", llvm.functionType(g.voidTy, [g.cintTy]))
           discard g.b.buildCall2(exitFn.globalGetValueType(), exitFn, [code], "")
         discard g.b.buildRetVoid()
 
