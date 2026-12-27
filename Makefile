@@ -136,6 +136,16 @@ run-testament-noskip: $(NLVMR) lib/nim/testament/testament$(EXE)
 # folders (the per-test cache key doesn't include --os/--cpu).
 TESTAMENT_BASE := --megatest:off --targets:c "--nim:../../nlvm/nlvmr"
 
+# refc is broken on wasm32 (nlvm's refc support crashes the linker), so refc
+# variants are excluded at the testament level instead of via the skip file:
+# --skipMatching inspects the assembled command line, catching both `matrix:`
+# variants and `--mm:refc`/`--gc:refc` baked into `cmd:` templates (the latter
+# can't be enumerated in a skip file — their test names don't reveal them).
+# Both wasi targets need it: update-skipped-wasi regenerates
+# skipped-tests-wasi.txt without refc entries, run-testament-wasi skips them
+# via the pattern.
+WASI_SKIP := --skipMatching:--mm:refc --skipMatching:--gc:refc
+
 # Run testament for a cross target: $(1)=os $(2)=cpu $(3)=exec runner
 # $(4)=results dir under lib/nim, $(5)=extra args (e.g. --skipFrom:...).
 # Prefix the call with a literal '-' where failing tests must not abort the
@@ -163,7 +173,7 @@ run-testament-wine: $(NLVMR) lib/nim/testament/testament$(EXE) wine-no-crash-dia
 
 .PHONY: run-testament-wasi
 run-testament-wasi: $(NLVMR) lib/nim/testament/testament$(EXE)
-	$(call run-cross-testament,wasip1,wasm32,wasmtime,testresults-wasi,--skipFrom:../../skipped-tests-wasi.txt)
+	$(call run-cross-testament,wasip1,wasm32,wasmtime,testresults-wasi,$(WASI_SKIP) --skipFrom:../../skipped-tests-wasi.txt)
 
 .PHONY: test
 test: run-testament
@@ -183,7 +193,7 @@ update-skipped-wine: $(NLVMR) lib/nim/testament/testament$(EXE) wine-no-crash-di
 
 .PHONY: update-skipped-wasi
 update-skipped-wasi: $(NLVMR) lib/nim/testament/testament$(EXE)
-	-$(call run-cross-testament,wasip1,wasm32,wasmtime,testresults-wasi,)
+	-$(call run-cross-testament,wasip1,wasm32,wasmtime,testresults-wasi,$(WASI_SKIP))
 	@-$(call classify-to-skipped,lib/nim/testresults-wasi,skipped-tests-wasi.txt)
 
 # Refresh every skip list; `make -j3 update-skipped-all` runs the three in
