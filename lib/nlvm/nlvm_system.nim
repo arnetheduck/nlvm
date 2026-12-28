@@ -229,7 +229,7 @@ proc nlvmExceptionCleanup(
 
 var ehGlobals {.threadvar.}: NlvmEhGlobals
 
-proc unhandledException(e: ptr UnwindException) {.noreturn.} =
+proc unhandledException(e: ptr UnwindException) {.compilerproc, noreturn.} =
   discard c_fflush(cstdout)
   if e[].isNative():
     let e = e.toNlvmException()
@@ -415,7 +415,11 @@ proc nlvmBeginCatch(unwindArg: pointer) {.compilerproc.} =
     ehGlobals.closureException = nil # Just in case, see workaround notes
     exceptionHeader.handlerCount =
       if exceptionHeader.handlerCount < 0:
-        -exceptionHeader.handlerCount +% 1
+        # Re-caught after a reraise: the handlers that had caught it have
+        # unwound, so this handler is the only active one. (The Itanium
+        # excPad EndCatch normally clears the negative state first, but a
+        # wasm catchpad re-catches directly.)
+        1
       else:
         exceptionHeader.handlerCount +% 1
 
@@ -459,6 +463,33 @@ proc nlvmEndCatch() {.compilerproc.} =
   else:
     deleteException(ehGlobals.caughtExceptions)
     ehGlobals.caughtExceptions = nil
+
+when defined(nimV2):
+  # WebAssembly funclet EH: the catchpad is a catch-all (`catchpad [null]`), so
+  # the type matching that the Itanium personality would do is done here, in the
+  # generated IR. `unwindExc` is the pointer returned by
+  # `llvm.wasm.get.exception` (points at the `unwindException` field, the last
+  # field of NlvmException); `catchTI` is the TypeInfo of the except branch.
+  proc nlvmCanCatch(unwindExc: pointer, catchTI: PNimTypeV2): bool {.compilerproc.} =
+    let nlvmExc = toNlvmException(cast[ptr UnwindException](unwindExc))
+    let nimExc = nlvmExc[].nimException
+    # the dynamic type info is stored at the beginning of the exception object
+    let dynTI = cast[ptr PNimTypeV2](addr nimExc[])[]
+    let cd = catchTI.depth
+    cd <= dynTI.depth and dynTI.display[cd] == catchTI.display[cd]
+
+else:
+  proc nlvmCanCatch(unwindExc: pointer, catchTI: PNimType): bool {.compilerproc.} =
+    let nlvmExc = toNlvmException(cast[ptr UnwindException](unwindExc))
+    let nimExc = nlvmExc[].nimException
+    let dynTI = cast[ptr PNimType](addr nimExc[])[]
+    var tmp = dynTI
+    result = false
+    while tmp != nil:
+      if tmp == catchTI:
+        result = true
+        break
+      tmp = tmp.base
 
 func canCatch(catchType, thrownType: PNimType): bool =
   var tmp = thrownType

@@ -546,6 +546,8 @@ tests/stdlib/tos.nim c --mm:orc # Compiler/error / reExitcodesDiffer
 tests/stdlib/tos.nim c --mm:refc # Compiler/error / reExitcodesDiffer
 tests/stdlib/tosproc.nim c --mm:orc # Assertion / reExitcodesDiffer
 tests/stdlib/tosproc.nim c --mm:refc # Assertion / reExitcodesDiffer
+tests/stdlib/tosprocterminate.nim c --mm:orc # Assertion / reNimcCrash
+tests/stdlib/tosprocterminate.nim c --mm:refc # Assertion / reNimcCrash
 tests/stdlib/tparseipv6.nim c --mm:orc # Unclassified / reOutputsDiffer
 tests/stdlib/tparseipv6.nim c --mm:refc # Unclassified / reOutputsDiffer
 tests/stdlib/tpegs.nim c --exceptions:goto # Unclassified / reOutputsDiffer

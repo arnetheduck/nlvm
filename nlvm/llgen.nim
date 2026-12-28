@@ -59,6 +59,14 @@ type
     landingRes: llvm.ValueRef
     resumeBlock: llvm.BasicBlockRef
     inUncheckedAssignSection: int # Counter for cast(uncheckedAssign) blocks
+    # WebAssembly funclet EH: the funclet pad (catchpad/cleanuppad token) of
+    # the region currently being generated in this function; nil when not
+    # inside a funclet region. Calls made while this is set get a `"funclet"`
+    # operand bundle pointing at it (required by the wasm EH pipeline). Kept
+    # per function: generating a nested body switches `g.f`, so a caller's
+    # pad can never leak into a callee's IR (a cross-function funclet bundle
+    # would be invalid).
+    funcletPad: llvm.ValueRef
 
   LLModule = ref object of PPassContext
     ## One LLModule per .nim file (module)
@@ -79,6 +87,7 @@ type
 
     init: LLFunc
     f: LLFunc
+    mainProc: PSym # The main module's `main` proc, called from the entry point
 
     # Cached types
     primitives: array[TTypeKind, llvm.TypeRef]
@@ -153,6 +162,10 @@ type
     # Exception handling
     personalityFn: llvm.ValueRef
     landingPadTy: llvm.TypeRef
+
+    # WebAssembly funclet EH
+    wasmGetExceptionFn: llvm.ValueRef
+    wasmPersonalityFn: llvm.ValueRef
 
     lto: LtoKind
 
@@ -599,7 +612,8 @@ proc encodeType(g: LLGen, t: PType): string =
       tyAnything,
       tyNil,
       tyEmpty,
-      tyNone:
+      tyNone,
+      tyUntyped:
     result = encodeName(kindName)
   of tyAlias, tyInferred, tyOwned:
     result = encodeType(g, t.elementType)
@@ -1077,6 +1091,81 @@ proc buildStoreNull(g: LLGen, ty: llvm.TypeRef, tgt: llvm.ValueRef) =
   else:
     discard g.b.buildStore(ty.constNull(), tgt)
 
+proc attachFuncletBundle(g: LLGen, v: llvm.ValueRef): llvm.ValueRef =
+  # WebAssembly funclet EH: every non-intrinsic call inside a funclet region
+  # must carry a `"funclet"` operand bundle pointing at the region's pad, else
+  # WinEHPrepare deletes it. No-op outside a region (funcletPad == nil) and for
+  # intrinsics (the pipeline skips those anyway).
+  # Adding a bundle to a call that lacks one clones the call and erases the
+  # original, so the (possibly new) value must be returned to the caller.
+  if g.f.funcletPad != nil:
+    return nimSetFuncletBundle(v, g.f.funcletPad)
+  v
+
+# Wrappers around the builder's call/invoke that attach the funclet bundle when
+# we're generating inside a funclet region. All call sites go through these.
+proc buildCall2(
+    g: LLGen,
+    fty: llvm.TypeRef,
+    f: llvm.ValueRef,
+    args: openArray[llvm.ValueRef],
+    name: cstring,
+): llvm.ValueRef =
+  # A void result cannot be named (LLVM asserts); drop the name in that case.
+  let name =
+    if fty.getReturnType().getTypeKind() == llvm.VoidTypeKind:
+      cstring("")
+    else:
+      name
+  g.attachFuncletBundle(g.b.buildCall2(fty, f, args, name))
+
+proc buildInvoke2(
+    g: LLGen,
+    fty: llvm.TypeRef,
+    f: llvm.ValueRef,
+    args: openArray[llvm.ValueRef],
+    then: llvm.BasicBlockRef,
+    catch: llvm.BasicBlockRef,
+    name: cstring = "",
+): llvm.ValueRef =
+  # A void result cannot be named (LLVM asserts); drop the name in that case.
+  let name =
+    if fty.getReturnType().getTypeKind() == llvm.VoidTypeKind:
+      cstring("")
+    else:
+      name
+  g.attachFuncletBundle(g.b.buildInvoke2(fty, f, args, then, catch, name))
+
+proc invokeOrCall(
+    g: LLGen,
+    fty: llvm.TypeRef,
+    f: llvm.ValueRef,
+    args: openArray[llvm.ValueRef],
+    then: llvm.BasicBlockRef,
+    name: cstring,
+    createThen: bool,
+): llvm.ValueRef =
+  # Call `f`, as an `invoke` unwinding to the innermost try's pad when one is
+  # active, otherwise as a plain `call`. With `createThen`, a fresh successor
+  # block is created and entered after the invoke; otherwise the caller-owned
+  # `then` is branched to after a plain call (and is the invoke's successor).
+  # The void-name rule lives in buildCall2/buildInvoke2.
+  if g.f.nestedTryStmts.len > 0:
+    let pad = g.f.nestedTryStmts[^1].pad
+    if pad != nil:
+      let then =
+        if createThen:
+          g.b.appendBasicBlockInContext(g.lc, g.nn("invoke.then", f))
+        else:
+          then
+      result = g.buildInvoke2(fty, f, args, then, pad, name)
+      if createThen:
+        g.b.positionAndMoveToEnd(then)
+      return
+  result = g.buildCall2(fty, f, args, name)
+  if not createThen:
+    discard g.b.buildBr(then)
+
 proc buildCallOrInvoke(
     g: LLGen,
     fty: llvm.TypeRef,
@@ -1084,20 +1173,7 @@ proc buildCallOrInvoke(
     args: openArray[llvm.ValueRef],
     name: cstring,
 ): llvm.ValueRef =
-  let name =
-    if fty.getReturnType().getTypeKind() == llvm.VoidTypeKind:
-      cstring("")
-    else:
-      name
-
-  if g.f.nestedTryStmts.len > 0:
-    let
-      then = g.b.appendBasicBlockInContext(g.lc, g.nn("invoke.then", f))
-      res = g.b.buildInvoke2(fty, f, args, then, g.f.nestedTryStmts[^1].pad, name)
-    g.b.positionAndMoveToEnd(then)
-    res
-  else:
-    g.b.buildCall2(fty, f, args, name)
+  g.invokeOrCall(fty, f, args, nil, name, createThen = true)
 
 proc buildCallOrInvokeBr(
     g: LLGen,
@@ -1107,18 +1183,7 @@ proc buildCallOrInvokeBr(
     args: openArray[llvm.ValueRef],
     name: cstring,
 ): llvm.ValueRef =
-  let name =
-    if fty.getReturnType().getTypeKind() == llvm.VoidTypeKind:
-      cstring("")
-    else:
-      name
-  if g.f.nestedTryStmts.len > 0:
-    let res = g.b.buildInvoke2(fty, f, args, then, g.f.nestedTryStmts[^1].pad, name)
-    res
-  else:
-    let res = g.b.buildCall2(fty, f, args, name)
-    discard g.b.buildBr(then)
-    res
+  g.invokeOrCall(fty, f, args, then, name, createThen = false)
 
 proc buildOpenArray(g: LLGen, data, len: llvm.ValueRef): llvm.ValueRef =
   let a0 =
@@ -1946,6 +2011,8 @@ proc llType(g: LLGen, typ: PType, deep = true): llvm.TypeRef =
   case typ.kind
   of tyBool, tyChar, tyNil, tyTyped, tyNone:
     g.primitives[typ.kind]
+  of tyUntyped:
+    g.primitives[tyNil] # untyped params are compile-time only; dummy type
   of tyGenericBody, tyGenericInst, tyGenericInvocation, tyGenericParam, tyDistinct,
       tyOrdinal, tyTypeDesc, tyAlias, tySink, tyUserTypeClass, tyUserTypeClassInst,
       tyInferred, tyStatic, tyOwned, tyOr:
@@ -3798,14 +3865,7 @@ proc callCompilerProc(
     allArgs.add(a)
 
   if noInvoke or g.f.nestedTryStmts.len == 0:
-    let
-      name =
-        if fty.getReturnType().getTypeKind() == llvm.VoidTypeKind:
-          cstring("")
-        else:
-          name
-
-      ret = g.b.buildCall2(fty, f, allArgs, name)
+    let ret = g.buildCall2(fty, f, allArgs, name)
     if noReturn:
       discard g.b.buildUnreachable()
       g.b.positionBuilderAtEnd(g.getDeadBlock())
@@ -3830,7 +3890,7 @@ proc callBSwap(g: LLGen, v: llvm.ValueRef, n: cuint): llvm.ValueRef =
     fty = llvm.functionType(it, [it])
     f = g.m.getOrInsertFunction("llvm.bswap.i" & $n, fty)
 
-  g.b.buildCall2(fty, f, [v], g.nn("bswap", v))
+  g.buildCall2(fty, f, [v], g.nn("bswap", v))
 
 proc callCTPop(g: LLGen, v: llvm.ValueRef, retTy: llvm.TypeRef): llvm.ValueRef =
   let
@@ -3901,14 +3961,14 @@ proc callMemset(g: LLGen, tgt, v, len: llvm.ValueRef) =
       fty = llvm.functionType(g.voidTy, [g.ptrTy, g.int8Ty, g.int64Ty, g.int1Ty])
       f = g.m.getOrInsertFunction("llvm.memset.p0.i64", fty)
 
-    discard g.b.buildCall2(fty, f, [tgt, v8, len, g.constInt1(false)], "")
+    discard g.buildCall2(fty, f, [tgt, v8, len, g.constInt1(false)], "")
   else:
     let
       fty = llvm.functionType(g.voidTy, [g.ptrTy, g.int8Ty, g.int32Ty, g.int1Ty])
       f = g.m.getOrInsertFunction("llvm.memset.p0.i32", fty)
       len32 = g.b.buildZExt(len, g.int32Ty, "memset.l32")
 
-    discard g.b.buildCall2(fty, f, [tgt, v8, len32, g.constInt1(false)], "")
+    discard g.buildCall2(fty, f, [tgt, v8, len32, g.constInt1(false)], "")
 
 proc callMemcpy(g: LLGen, tgt, src, len: llvm.ValueRef) =
   if len.typeOfX().getIntTypeWidth() == 64:
@@ -3916,14 +3976,14 @@ proc callMemcpy(g: LLGen, tgt, src, len: llvm.ValueRef) =
       fty = llvm.functionType(g.voidTy, [g.ptrTy, g.ptrTy, g.int64Ty, g.int1Ty])
       f = g.m.getOrInsertFunction("llvm.memcpy.p0.p0.i64", fty)
 
-    discard g.b.buildCall2(fty, f, [tgt, src, len, g.constInt1(false)], "")
+    discard g.buildCall2(fty, f, [tgt, src, len, g.constInt1(false)], "")
   else:
     let
       fty = llvm.functionType(g.voidTy, [g.ptrTy, g.ptrTy, g.int32Ty, g.int1Ty])
       f = g.m.getOrInsertFunction("llvm.memcpy.p0.p0.i32", fty)
       len32 = g.b.buildZExt(len, g.int32Ty, "memcpy.l32")
 
-    discard g.b.buildCall2(fty, f, [tgt, src, len32, g.constInt1(false)], "")
+    discard g.buildCall2(fty, f, [tgt, src, len32, g.constInt1(false)], "")
 
 proc callCtpop(g: LLGen, v: llvm.ValueRef, size: BiggestInt): llvm.ValueRef =
   let
@@ -3933,7 +3993,7 @@ proc callCtpop(g: LLGen, v: llvm.ValueRef, size: BiggestInt): llvm.ValueRef =
     )
     f = g.m.getOrInsertFunction("llvm.ctpop.i" & $bits, fty)
 
-  g.b.buildCall2(fty, f, [v], g.nn("ctpop", v))
+  g.buildCall2(fty, f, [v], g.nn("ctpop", v))
 
 proc callErrno(g: LLGen, prefix: string): llvm.ValueRef =
   # depending on the C library, errno will be a function - currently implemented
@@ -3947,7 +4007,7 @@ proc callErrno(g: LLGen, prefix: string): llvm.ValueRef =
       else:
         g.m.getOrInsertFunction("__" & prefix & "errno_location", fty)
 
-  g.b.buildCall2(fty, f, [], g.nn(prefix & "errno"))
+  g.buildCall2(fty, f, [], g.nn(prefix & "errno"))
 
 proc callIobFunc(g: LLGen, idx: int32): llvm.ValueRef =
   # stdin/stdout/stderr for msvcrt/ucrt
@@ -3956,7 +4016,7 @@ proc callIobFunc(g: LLGen, idx: int32): llvm.ValueRef =
     fty = llvm.functionType(g.ptrTy, [g.int32Ty()])
     f = g.m.getOrInsertFunction("__acrt_iob_func", fty)
     tmp = g.localAlloca(g.ptrTy, g.nn("crt.tmp"))
-    iob = g.b.buildCall2(fty, f, [g.constInt32(idx)], g.nn("__acrt_iob_func" & $idx))
+    iob = g.buildCall2(fty, f, [g.constInt32(idx)], g.nn("__acrt_iob_func" & $idx))
 
   discard g.b.buildStore(iob, tmp)
   tmp
@@ -3968,7 +4028,7 @@ proc callEnviron(g: LLGen): llvm.ValueRef =
   let
     fty = llvm.functionType(g.ptrTy, [])
     f = g.m.getOrInsertFunction("__p__environ", fty)
-  g.b.buildCall2(fty, f, [], g.nn("_environ"))
+  g.buildCall2(fty, f, [], g.nn("_environ"))
 
 proc callWithOverflow(
     g: LLGen, op: string, a, b: llvm.ValueRef, name: string
@@ -3980,7 +4040,7 @@ proc callWithOverflow(
       "llvm." & op & ".with.overflow.i" & $t.getIntTypeWidth(), fty
     )
 
-  g.b.buildCall2(fty, f, [a, b], name)
+  g.buildCall2(fty, f, [a, b], name)
 
 proc callRaise(
     g: LLGen, cond: llvm.ValueRef, raiser: string, args: varargs[llvm.ValueRef]
@@ -4095,14 +4155,14 @@ proc callExpect(g: LLGen, v: llvm.ValueRef, expected: bool): llvm.ValueRef =
     )
     f = g.m.getOrInsertFunction("llvm.expect.i8", fty)
 
-  g.b.buildCall2(fty, f, [v, g.constInt8(int8(ord expected))], g.nn("expect", v))
+  g.buildCall2(fty, f, [v, g.constInt8(int8(ord expected))], g.nn("expect", v))
 
 proc callEhTypeIdFor(g: LLGen, v: llvm.ValueRef): llvm.ValueRef =
   let
     fty = llvm.functionType(g.int32Ty, [g.ptrTy])
     f = g.m.getOrInsertFunction("llvm.eh.typeid.for.p0", fty)
 
-  g.b.buildCall2(fty, f, [v], g.nn("eh.typeid", v))
+  g.buildCall2(fty, f, [v], g.nn("eh.typeid", v))
 
 proc callIsObj(g: LLGen, v: llvm.ValueRef, typ: PType): llvm.ValueRef =
   let
@@ -4163,7 +4223,7 @@ proc callFabs(g: LLGen, v: llvm.ValueRef): llvm.ValueRef =
     fty = llvm.functionType(t, [t])
     f = g.m.getOrInsertFunction("llvm.fabs." & typeSuffix(t), fty)
 
-  g.b.buildCall2(fty, f, [v], g.nn("fabs", v))
+  g.buildCall2(fty, f, [v], g.nn("fabs", v))
 
 proc callCopysign(g: LLGen, a, b: llvm.ValueRef): llvm.ValueRef =
   let
@@ -4171,7 +4231,7 @@ proc callCopysign(g: LLGen, a, b: llvm.ValueRef): llvm.ValueRef =
     fty = llvm.functionType(t, [t])
     f = g.m.getOrInsertFunction("llvm.copysign." & typeSuffix(t), fty)
 
-  g.b.buildCall2(fty, f, [a, b], g.nn("copysign", a))
+  g.buildCall2(fty, f, [a, b], g.nn("copysign", a))
 
 proc genObjectInitFields(
     g: LLGen, mapper: var FieldMapper, n: PNode, ty: llvm.TypeRef, v: llvm.ValueRef
@@ -4614,7 +4674,7 @@ proc callReset(g: LLGen, typ: PType, v: LLValue) =
     let
       f = g.genResetFunc(typ)
       fty = f.globalGetValueType()
-    discard g.b.buildCall2(fty, f, [v.v], "")
+    discard g.buildCall2(fty, f, [v.v], "")
 
 proc callAssign(
   g: LLGen, typ: PType, dest, src, shallow: llvm.ValueRef, checkType = true
@@ -4926,7 +4986,7 @@ proc callAssign(
     let
       f = g.genAssignFunc(typ)
       fty = f.globalGetValueType()
-    discard g.b.buildCall2(fty, f, [dest, src, shallow], "")
+    discard g.buildCall2(fty, f, [dest, src, shallow], "")
 
 # TODO using a constant here results in compile-time differences in hash member
 #      order which is weird
@@ -5101,6 +5161,14 @@ proc addNimFunction(g: LLGen, sym: PSym): llvm.ValueRef =
 
   f
 
+func isWasmEH(c: ConfigRef): bool =
+  # WebAssembly only supports the funclet (catchpad/cleanuppad) EH model, not
+  # the Itanium landingpad model that the other targets use.
+  c.target.targetCPU == cpuWasm32
+
+func isWasmEH(g: LLGen): bool =
+  g.config.isWasmEH()
+
 proc genFunction(g: LLGen, s: PSym): LLValue =
   if s.id in g.symbols:
     let
@@ -5174,7 +5242,7 @@ proc genFunctionWithBody(g: LLGen, s: PSym): LLValue =
     result.v.setSection(g.config.getConfigVar("nlvm.bpf.section", ""))
   elif lfExportLib in s.loc.flags:
     result.v.setLinkage(llvm.ExternalLinkage)
-    if g.config.target.targetCPU == cpuWasm32:
+    if g.isWasmEH():
       result.v.addFuncAttribute(
         g.lc.createStringAttribute("wasm-export-name", g.llName(s))
       )
@@ -5193,6 +5261,9 @@ proc genFunctionWithBody(g: LLGen, s: PSym): LLValue =
     typ = s.typ.skipTypes(abstractInst)
     f = g.newLLFunc(result.v, s)
 
+  # `funcletPad` lives on the LLFunc, so switching to `f` via withFunc
+  # automatically gives the generated body a clean (nil) pad and restores
+  # the caller's on exit - a cross-function funclet bundle would be invalid.
   g.withFunc(f):
     var ret: (llvm.TypeRef, llvm.ValueRef)
 
@@ -7464,7 +7535,7 @@ proc genMagicLengthStr(g: LLGen, n: PNode): LLValue =
   f.addFuncAttribute(g.attrNoUnwind)
 
   let v1 = g.buildTruncOrExt(
-    g.b.buildCall2(fty, f, [v], g.nn("str.len.call", n)), g.primitives[tyInt], false
+    g.buildCall2(fty, f, [v], g.nn("str.len.call", n)), g.primitives[tyInt], false
   )
   discard g.b.buildBr(ldone)
 
@@ -8525,7 +8596,7 @@ proc genMagicMove(g: LLGen, n: PNode, load: bool): LLValue =
         case skipTypes(n[1].skipAddr.typ, abstractVar + {tyStatic}).kind
         of tyOpenArray, tyVarargs:
           let oa = g.b.buildLoad2(g.llOpenArrayType(), ax.v)
-          discard g.b.buildCall2(
+          discard g.buildCall2(
             fty,
             f,
             [
@@ -8535,7 +8606,7 @@ proc genMagicMove(g: LLGen, n: PNode, load: bool): LLValue =
             "",
           )
         else:
-          discard g.b.buildCall2(fty, f, [ax.v], "")
+          discard g.buildCall2(fty, f, [ax.v], "")
     else:
       if n[1].kind == nkSym and isSinkParam(n[1].sym):
         let
@@ -10018,7 +10089,11 @@ proc genNodeChckRange(g: LLGen, n: PNode, load: bool): LLValue =
     if n[0].typ.kind in {tyUInt, tyUInt64}:
       let
         a = g.buildTruncOrExt(axl, g.primitives[tyUInt64], n[0].typ)
-        c = g.buildTruncOrExt(cx, ax.v.typeOfX, n[2].typ)
+        # both operands must share a type: `a` is widened to uint64, so the
+        # upper bound has to be widened to uint64 as well. Using the value's
+        # native type here produced `icmp ugt i64, i32` when the source was a
+        # 32-bit `uint` (e.g. wasm32), tripping ICmpInst::AssertOK.
+        c = g.buildTruncOrExt(cx, g.primitives[tyUInt64], n[2].typ)
         cmp = g.b.buildICmp(llvm.IntUGT, a, c, g.nn("rng.ugt"))
       g.callRaise(cmp, "raiseRangeErrorNoArgs")
     else:
@@ -10091,10 +10166,14 @@ proc genNodeProcDef(g: LLGen, n: PNode) =
     return
   if g.graph.getBody(s).kind == nkEmpty and lfDynamicLib notin s.loc.flags:
     return
+  # Procs with untyped params (macros/templates in disguise) are expanded at
+  # compile time and must not be code-generated
+  if s.typ != nil and (1 ..< s.typ.len).anyIt(s.typ[it].kind == tyUntyped):
+    return
 
   if ({sfExportc, sfCompilerProc} * s.flags == {sfExportc}) or
       (sfExportc in s.flags and lfExportLib in s.loc.flags) or (s.kind == skMethod):
-    g.forwardedProcs.add s #  g.genFunctionWithBody(s)
+    g.forwardedProcs.add s
 
 proc genNodeIfStmt(g: LLGen, n: PNode): LLValue =
   # TODO Single scope enough?
@@ -10331,6 +10410,128 @@ proc getLandingPadTy(g: LLGen): TypeRef =
 
   g.landingPadTy
 
+proc getWasmPersonality(g: LLGen): ValueRef =
+  # The personality is only name-classified by WasmEHPrepare (it must be
+  # `__gxx_wasm_personality_v0`); with a catch-all `catchpad [null]` it is never
+  # actually called, so this is just a declaration.
+  if g.wasmPersonalityFn.isNil:
+    g.wasmPersonalityFn = g.m.getOrInsertFunction(
+      "__gxx_wasm_personality_v0", llvm.functionType(g.int32Ty, [g.ptrTy])
+    )
+  g.wasmPersonalityFn
+
+proc getWasmGetException(g: LLGen): ValueRef =
+  # Rewritten to `llvm.wasm.catch` by WasmEHPrepare; returns the exception
+  # pointer for the current catchpad.
+  if g.wasmGetExceptionFn.isNil:
+    let tokenTy = g.lc.tokenTypeInContext()
+    g.wasmGetExceptionFn = g.m.getOrInsertFunction(
+      "llvm.wasm.get.exception", llvm.functionType(g.ptrTy, [tokenTy])
+    )
+  g.wasmGetExceptionFn
+
+proc setWasmEhFuncAttrs(g: LLGen, f: ValueRef) =
+  # A function that contains funclet pads needs the +exception-handling target
+  # feature and a personality function (name-classified only, never called).
+  f.addFuncAttribute(
+    g.lc.createStringAttribute("target-features", "+exception-handling")
+  )
+  # Setting the personality is idempotent; no need to check (getPersonalityFn()
+  # asserts when absent, so avoid calling it here).
+  f.setPersonalityFn(g.getWasmPersonality())
+
+proc emitCatchSwitch(
+    g: LLGen,
+    within: llvm.ValueRef,
+    unwind: llvm.BasicBlockRef,
+    handler: llvm.BasicBlockRef,
+    name: cstring,
+): llvm.ValueRef =
+  # A funclet catchswitch whose sole handler is `handler` (the catchpad
+  # block). `within`/`unwind` are the enclosing catchpad token / unwind
+  # destination, or nil at the top level / unwinding to the caller.
+  result = g.b.buildCatchSwitch(within, unwind, 1, name)
+  addHandler(result, handler)
+
+proc emitCatchPad(g: LLGen, sw: llvm.ValueRef, name: cstring): llvm.ValueRef =
+  # A catch-all `catchpad [null]` nested in `sw`; type matching is done in
+  # generated code (nlvmCanCatch), not by the personality.
+  var catchArgs: array[1, llvm.ValueRef] = [g.nullPtr]
+  g.b.buildCatchPad(sw, addr(catchArgs[0]), 1, name)
+
+proc getWasmException(g: LLGen, cpi: llvm.ValueRef, name: cstring): llvm.ValueRef =
+  let fn = g.getWasmGetException()
+  g.buildCall2(fn.globalGetValueType(), fn, [cpi], name)
+
+# Runtime catch bookkeeping shared by both EH models: the Itanium path passes
+# the landingpad's landed pointer, the wasm path the llvm.wasm.get.exception
+# result; both end up as the exception pointer `nlvmBeginCatch` expects.
+proc beginCatch(g: LLGen, exn: llvm.ValueRef) =
+  discard g.callCompilerProc("nlvmBeginCatch", [exn], noInvoke = true)
+
+proc endCatch(g: LLGen) =
+  discard g.callCompilerProc("nlvmEndCatch", [], noInvoke = true)
+
+proc reraise(g: LLGen) =
+  discard g.callCompilerProc("nlvmReraise", [], noReturn = true)
+
+proc exceptBranchTypes(ni: PNode): seq[PType] =
+  ## Types of a typed `except T1, T2 as e` branch (its body is `ni[^1]`).
+  ## A bare `except:` (len == 1) has none.
+  if ni.len > 1:
+    for j in 0 .. ni.len - 2:
+      result.add(
+        if ni[j].isInfixAs():
+          ni[j][1].typ
+        else:
+          ni[j].typ
+      )
+
+proc nearestBodyTryPad(g: LLGen, start = -2): llvm.BasicBlockRef =
+  ## Unwind destination of the nearest enclosing try that is in its *body*
+  ## (not `inExcept`), scanning outward from `start` (default `-2`: the top
+  ## of the stack; `-1` is a valid explicit start meaning "skip the top").
+  ## Handlers are skipped: re-entering a handler that is already running is
+  ## wrong. Returns nil when no such try exists (unwind to the caller) or
+  ## its pad is not yet known. On the wasm path this is the enclosing try's
+  ## catch dispatch; on the Itanium path its tryPad.
+  let hi = if start == -2: g.f.nestedTryStmts.high else: start
+  for i in countdown(hi, 0):
+    if not g.f.nestedTryStmts[i].inExcept and g.f.nestedTryStmts[i].tryPad != nil:
+      return g.f.nestedTryStmts[i].tryPad
+  nil
+
+proc nearestBodyTryCmps(g: LLGen): llvm.BasicBlockRef =
+  ## Type-comparison block of the nearest enclosing try in its body
+  ## (Itanium path only), or the function resume block when there is none.
+  result = g.f.resumeBlock
+  for i in countdown(g.f.nestedTryStmts.high, 0):
+    if not g.f.nestedTryStmts[i].inExcept:
+      result = g.f.nestedTryStmts[i].cmps
+      break
+
+proc genTryResult(g: LLGen, n: PNode, typ: PType, result: var LLValue) =
+  ## Generate a try body / handler body, assigning its value to the try's
+  ## result slot when the try has a type. Shared by both EH lowerings.
+  if result.v != nil and not typ.isEmptyType():
+    let bx = g.genAsgnNode(n, typ, result)
+    g.genAssignment(result, bx, typ, {needToCopy})
+  else:
+    g.genNode(n)
+
+proc genFinalizer(g: LLGen, fin: PNode) =
+  ## Generate a `finally` body (an nkFinally node) in its own block.
+  discard g.f.startBlock(nil, nil)
+  g.genNode(fin[0])
+  g.f.endBlock()
+
+proc genFinalizerInFin(g: LLGen, fin: PNode) =
+  ## `genFinalizer` with `inFin` set on the innermost try entry, so
+  ## control-flow escapes inside it (return/break/raise) don't re-run it.
+  g.f.nestedTryStmts[^1].inFin = true
+  g.genFinalizer(fin)
+  g.f.nestedTryStmts[^1].inFin = false
+
 proc finNode(n: PNode): PNode =
   assert n.kind in {nkTryStmt, nkHiddenTryStmt}, $n.kind
   if n[^1].kind == nkFinally:
@@ -10365,16 +10566,8 @@ proc genLandingPad(
           hasCatchAll = true
           landing.addClause(g.nullPtr)
         else:
-          for j in 0 .. ni.len - 2: #`except Type`
-            let
-              etyp =
-                if ni[j].isInfixAs():
-                  ni[j][1].typ
-                else:
-                  ni[j].typ
-              eti = g.genTypeInfo(etyp)
-
-            landing.addClause(eti)
+          for etyp in exceptBranchTypes(ni): # `except Type`
+            landing.addClause(g.genTypeInfo(etyp))
 
       if not hasCatchAll:
         let fin = n.finNode
@@ -10412,28 +10605,257 @@ proc genLandingPad(
     discard g.b.buildStore(landing, g.f.landingRes)
 
     if inExc:
-      discard g.callCompilerProc("nlvmEndCatch", [], noInvoke = true)
-      var nextCmps = g.f.resumeBlock
-      for i in countdown(g.f.nestedTryStmts.high, 0):
-        if not g.f.nestedTryStmts[i].inExcept:
-          nextCmps = g.f.nestedTryStmts[i].cmps
-          break
-
-      discard g.b.buildBr(nextCmps)
+      g.endCatch()
+      discard g.b.buildBr(g.nearestBodyTryCmps())
     else:
       discard g.b.buildBr(cmps)
 
   pad
 
-proc genNodeTryStmt(g: LLGen, n: PNode, load: bool): LLValue =
+proc genNodeTryStmtWasm(g: LLGen, n: PNode, load: bool): LLValue =
   let typ = n.deepTyp
+  # The funclet pad of the region this try is generated inside (an enclosing
+  # try's catchpad/cleanuppad). Nested tries and finally sections must restore
+  # this rather than clear it - otherwise calls emitted afterwards in the
+  # enclosing region lose their "funclet" operand bundle and get deleted by
+  # WinEHPrepare::removeImplausibleInstructions.
+  let savedPad = g.f.funcletPad
 
-  template genOrAssign(n: PNode) =
-    if result.v != nil and not typ.isEmptyType():
-      let bx = g.genAsgnNode(n, typ, result)
-      g.genAssignment(result, bx, typ, {needToCopy})
-    else:
-      g.genNode(n)
+  if not typ.isEmptyType():
+    result =
+      LLValue(v: g.localAlloca(g.llType(typ), g.nn("try.res", n)), storage: OnStack)
+    g.buildStoreNull(result.v.getAllocatedType(), result.v)
+    g.genObjectInit(typ, result.v)
+
+  let
+    fin = n.finNode
+    hasFin = fin != nil
+    hasExcept = (1 ..< n.len).anyIt(n[it].kind == nkExceptBranch)
+
+  # The parent pad for our catchswitch: the funclet region we're currently
+  # generating inside (an enclosing try's catchpad), or nil at top level.
+  # Keying this off the innermost nested-try entry's `inExcept` flag is wrong:
+  # an except handler's body is wrapped in its own try level, so a try nested
+  # inside that handler sees the wrapper entry (inExcept=false) on top of the
+  # stack and would emit `within none`. That breaks WinEHPrepare's check that
+  # every unwind edge leaving a catch region agrees with its parent
+  # catchswitch's unwind dest. g.f.funcletPad is the enclosing catchpad in every
+  # such case.
+  let withinToken = g.f.funcletPad
+
+  # Where a no-match rethrow / finally-only cleanup continues unwinding.
+  # The IR verifier requires that unwind edges leaving a catch region agree
+  # with the *parent catchswitch's* unwind dest. Since a top-level catchswitch
+  # unwinds to the caller, every catchswitch nested inside a handler must also
+  # unwind to the caller - pointing it at the enclosing try's catch dispatch
+  # (an edge back *into* the enclosing try region) fails that check and is
+  # also semantically wrong: a fresh exception raised inside a handler must
+  # propagate outward, not re-enter the handler that is already running.
+  # Inside an enclosing try's *body* this try's catch region must unwind to
+  # the enclosing try's dispatch, not to the caller: otherwise the enclosing
+  # try's dispatch can end up with no predecessors (when this nested try
+  # captures every invoke in the enclosing body), its try_table is never
+  # emitted, and a rethrow from this catchpad escapes to the top level
+  # instead of the enclosing try. Inside an enclosing *handler* the rule
+  # above applies, so the scan (which skips handlers) yields nil there.
+  # funcletPad is not a reliable signal here: a try generated inside a
+  # handler after a catchret escape has it cleared.
+  let outerUnwind = g.nearestBodyTryPad()
+
+  # The catch dispatch/pad is needed whenever there are except branches or a
+  # finalizer. The finalizer's exception-path copy runs in a catch-all pad: a
+  # cleanuppad region cannot be left through a catchret, so a `return`/`break`
+  # inside a finally could not be lowered with one - and with except branches
+  # present the body unwinds to the catchswitch, leaving a separate cleanuppad
+  # orphaned.
+  let needsCatchRegion = hasExcept or hasFin
+
+  let
+    tryEnd = g.b.appendBasicBlockInContext(g.lc, g.nn("try.end", n))
+    catchDispatch =
+      if needsCatchRegion:
+        g.b.appendBasicBlockInContext(g.lc, g.nn("try.dispatch", n))
+      else:
+        nil
+    catchStart =
+      if needsCatchRegion:
+        g.b.appendBasicBlockInContext(g.lc, g.nn("try.catch", n))
+      else:
+        nil
+
+  # Wasm funclet model: create the catchswitch before the body so the invoke
+  # unwind target points to the dispatch block (making the catchpad block
+  # reachable via exception handling). The DAGToDAG ISel implicitly handles
+  # catchswitch BBs. The catchpad is nested in the catchswitch.
+  g.setWasmEhFuncAttrs(g.f.f)
+
+  # Save the current block (where the try statement starts) so we can branch
+  # to the body block after creating the catchswitch.
+  let bodyEntry = g.b.getInsertBlock()
+
+  var catchSwitch: llvm.ValueRef = nil
+  if needsCatchRegion:
+    g.b.positionAndMoveToEnd(catchDispatch)
+    catchSwitch =
+      g.emitCatchSwitch(withinToken, outerUnwind, catchStart, g.nn("try.sw", n))
+
+  # The body's unwind target: the catch dispatch block (if any), else the
+  # outer region.
+  let bodyUnwind = if needsCatchRegion: catchDispatch else: outerUnwind
+
+  g.f.nestedTryStmts.add((n, false, false, bodyUnwind, nil, catchDispatch))
+
+  # Generate the body in a separate block so the invoke instructions are
+  # in the body, not in the catchswitch block. Branch from the try entry
+  # to the body block.
+  let bodyBlock = g.b.appendBasicBlockInContext(g.lc, g.nn("try.body", n))
+  g.b.positionBuilderAtEnd(bodyEntry)
+  discard g.b.buildBr(bodyBlock)
+  g.b.positionBuilderAtEnd(bodyBlock)
+  discard g.f.startBlock(nil, nil)
+  g.genTryResult(n[0], typ, result)
+  g.f.endBlock()
+
+  # Normal path: run the finally (if any) as a plain call, then continue
+  if hasFin:
+    g.genFinalizerInFin(fin)
+  discard g.b.buildBr(tryEnd)
+
+  # After the body, a nested try must no longer catch *this* try's exceptions
+  g.f.nestedTryStmts[^1].inExcept = true
+  # `excPad` (what `pad` returns while inExcept) must be this try's own
+  # catchswitch unwind dest, so invokes out of the handler agree with it:
+  # outerUnwind, i.e. the nearest enclosing body try's dispatch, or nil
+  # (unwind to caller) at the top level.
+  g.f.nestedTryStmts[^1].excPad = outerUnwind
+
+  # The catch region (except branches and the finalizer's exception path)
+  if needsCatchRegion:
+    # catch.start: a catch-all catchpad nested in the catchswitch;
+    # the exception type is matched in the generated IR (nlvmCanCatch)
+    g.b.positionAndMoveToEnd(catchStart)
+    let cpi = g.emitCatchPad(catchSwitch, g.nn("try.cpi", n))
+    g.f.funcletPad = cpi
+    let exn = g.getWasmException(cpi, g.nn("wasm.exn", n))
+
+    template emitHandler(bodyNode: PNode) =
+      g.beginCatch(exn)
+      discard g.f.startBlock(nil, nil)
+      g.genTryResult(bodyNode, typ, result)
+      g.f.endBlock()
+      if g.b.needsTerminator():
+        if hasFin:
+          # The finalizer runs while the exception is still current.
+          g.genFinalizerInFin(fin)
+        g.endCatch()
+        if g.f.funcletPad == cpi:
+          # Branch to a dedicated catchret block so the catchret is in a
+          # block that is unambiguously part of the catchpad region (not
+          # shared with the nested try's normal path).
+          # WebAssemblyLateEHPrepare moves the catchret target to
+          # immediately after this block (if not already a layout successor)
+          # so the CATCHRET becomes a fall-through, avoiding an out-of-scope
+          # BR that the CFG stackify would convert to a throw_ref.
+          let crB = g.b.appendBasicBlockInContext(g.lc, g.nn("try.catchret", n))
+          discard g.b.buildBr(crB)
+          g.b.positionAndMoveToEnd(crB)
+          discard g.b.buildCatchRet(cpi, tryEnd)
+        else:
+          # The handler body already escaped the funclet via a catchret
+          # (break / loop exit); the builder is outside the catchpad
+          # region, so continue with a plain branch instead of a second
+          # catchret from a non-funclet block.
+          discard g.b.buildBr(tryEnd)
+        # Restore the pad for the next handler / no-match chain, which are
+        # generated inside the catchpad region.
+        g.f.funcletPad = cpi
+
+    var caughtAll = false
+    for i in 1 ..< n.len:
+      let ni = n[i]
+      if ni.kind != nkExceptBranch:
+        break
+
+      if ni.len == 1: # `except:` - catch-all, emitted in the current block
+        emitHandler(ni[0])
+        caughtAll = true
+        break
+
+      for etyp in exceptBranchTypes(ni): # `except T`, `except T as e`
+        # Compare the exception's dynamic type against the branch type
+        let
+          eti = g.genTypeInfo(etyp)
+          m = g.callCompilerProc("nlvmCanCatch", [exn, eti])
+          mb = g.b.buildICmp(llvm.IntNE, m, g.constInt8(0), g.nn("try.match", n))
+          handler = g.b.appendBasicBlockInContext(g.lc, g.nn("try.handler", n))
+          ne = g.b.appendBasicBlockInContext(g.lc, g.nn("try.ne", n))
+
+        discard g.b.buildCondBr(mb, handler, ne)
+
+        g.b.positionAndMoveToEnd(handler)
+        emitHandler(ni[^1])
+
+        # No match - keep building the chain
+        g.b.positionAndMoveToEnd(ne)
+
+    if not caughtAll:
+      # No branch matched - run the finalizer (if any) while the exception is
+      # still current, then rethrow to the next outer catch region. This also
+      # covers the finally-only case (no except branches at all). Generate in
+      # the current block (the last `try.ne`, or the catchpad itself): a
+      # dedicated successor block here becomes an EH scope entry and LLVM
+      # wraps it in a catch_all that intercepts the rethrow.
+      # Make the exception current so the finalizer (if any) and the
+      # rethrow below see it.
+      g.beginCatch(exn)
+      if hasFin:
+        g.genFinalizerInFin(fin)
+
+      # The finalizer may escape (return/break/continue), which swallows the
+      # in-flight exception and leaves the builder in a predecessor-less block.
+      # Only emit the rethrow when the current block is actually reachable;
+      # otherwise just terminate the dead block.
+      if basicBlockAsValue(g.b.getInsertBlock()).getFirstUse() == nil:
+        discard g.b.buildUnreachable()
+      else:
+        # Re-raise through the runtime rather than llvm.wasm.rethrow: the
+        # intrinsic's RETHROW needs a dominating EH pad (getMatchingEHPad
+        # crashes on blocks reached only via catchret) and LLVM wraps blocks
+        # in a catchpad's funclet in catch_all try_tables that intercept the
+        # rethrow with the wrong stack convention, so a nested try's rethrow
+        # never reaches the enclosing try. When nested in an enclosing try's
+        # *body* (savedPad is nil), emit nlvmReraise as an invoke unwinding
+        # to the enclosing try's dispatch - like nlvmRaise calls in a try
+        # body - so the enclosing catchpad catches it. Inside an enclosing
+        # *handler* (savedPad set) or at the top level a plain call is
+        # right: the throw propagates outward to the top-level catch wrapper
+        # instead of re-entering the handler already running. nlvmReraise
+        # throws via _Unwind_RaiseException, the same runtime mechanism the
+        # Itanium (linux) path relies on for bare raises.
+        # excPad (this try's catchswitch unwind dest) drives whether this
+        # becomes an invoke to the enclosing body try's dispatch or a plain
+        # call unwinding to the caller.
+        g.reraise()
+
+    g.f.funcletPad = savedPad
+
+  # Continue after the try. Pop our nested-try entry: leaving it on the stack
+  # would make a subsequent sibling try compute `withinToken`/`outerUnwind`
+  # from this (finished) region and nest its catchswitch inside our catchpad,
+  # which fails WinEHPrepare verification. Mirrors the Itanium path's pop.
+  discard g.f.nestedTryStmts.pop()
+  g.b.positionAndMoveToEnd(tryEnd)
+  g.f.funcletPad = savedPad
+
+  if not typ.isEmptyType():
+    result =
+      g.maybeLoadValue(result.v.getAllocatedType(), result, load and result.v != nil)
+
+proc genNodeTryStmt(g: LLGen, n: PNode, load: bool): LLValue =
+  if g.isWasmEH():
+    return g.genNodeTryStmtWasm(n, load)
+
+  let typ = n.deepTyp
 
   if not typ.isEmptyType():
     result =
@@ -10453,7 +10875,7 @@ proc genNodeTryStmt(g: LLGen, n: PNode, load: bool): LLValue =
   # Generate code inside try block - anything that raises in here will jump
   # to tryPad
   discard g.f.startBlock(nil, nil)
-  genOrAssign(n[0])
+  g.genTryResult(n[0], typ, result)
   g.f.endBlock()
 
   # Happy ending - no exception was raised or it was raised and caught
@@ -10485,28 +10907,22 @@ proc genNodeTryStmt(g: LLGen, n: PNode, load: bool): LLValue =
       # catch-all
       hasCatchAll = true
 
-      discard g.callCompilerProc("nlvmBeginCatch", [landedPtr], noInvoke = true)
+      g.beginCatch(landedPtr)
 
       discard g.f.startBlock(nil, nil)
-      genOrAssign(ni[0])
+      g.genTryResult(ni[0], typ, result)
       g.f.endBlock()
 
       if g.b.needsTerminator():
         # Looks like exception was handled, release and jump to end-of-block
-        discard g.callCompilerProc("nlvmEndCatch", [], noInvoke = true)
+        g.endCatch()
         discard g.b.buildBr(tryEnd)
     else:
-      for j in 0 .. ni.len - 2: # `except A`, `except A as a`
+      for etyp in exceptBranchTypes(ni): # `except A`, `except A as a`
         # exception handler body will duplicated for every type
         # TODO we could avoid this..
 
-        let
-          etyp =
-            if ni[j].isInfixAs():
-              ni[j][1].typ
-            else:
-              ni[j].typ
-          eti = g.genTypeInfo(etyp)
+        let eti = g.genTypeInfo(etyp)
 
         # Compare raised type with exception handler type
         let
@@ -10521,15 +10937,15 @@ proc genNodeTryStmt(g: LLGen, n: PNode, load: bool): LLValue =
         g.b.positionBuilderAtEnd(eq)
 
         # Exception type matched, emit handler
-        discard g.callCompilerProc("nlvmBeginCatch", [landedPtr], noInvoke = true)
+        g.beginCatch(landedPtr)
 
         discard g.f.startBlock(nil, nil)
-        genOrAssign(ni[^1])
+        g.genTryResult(ni[^1], typ, result)
         g.f.endBlock()
 
         if g.b.needsTerminator():
           # Looks like exception was handled, release and jump to end-of-block
-          discard g.callCompilerProc("nlvmEndCatch", [], noInvoke = true)
+          g.endCatch()
 
           discard g.b.buildBr(tryEnd)
 
@@ -10551,13 +10967,11 @@ proc genNodeTryStmt(g: LLGen, n: PNode, load: bool): LLValue =
       # matching all types that were meant to be caught so here we build the
       # finally code in the section where none of the types matched - then
       # reraise.
-      discard g.callCompilerProc("nlvmBeginCatch", [landedPtr], noInvoke = true)
+      g.beginCatch(landedPtr)
 
-      discard g.f.startBlock(nil, nil)
-      g.genNode(fin[0])
-      g.f.endBlock()
+      g.genFinalizer(fin)
 
-      discard g.callCompilerProc("nlvmReraise", [], noReturn = true)
+      g.reraise()
 
       # With the finalizer done, we've done everything that happens "inside"
       # the context of the raised exception
@@ -10568,10 +10982,9 @@ proc genNodeTryStmt(g: LLGen, n: PNode, load: bool): LLValue =
       g.b.buildBrFallthrough(tryEnd)
       g.b.positionAndMoveToEnd(tryEnd)
 
-    # Emit finalizer code in happy path
-    discard g.f.startBlock(nil, nil)
-    g.genNode(fin[0])
-    g.f.endBlock()
+    # Emit finalizer code in happy path (entry already popped above, so
+    # no inFin guard - see genFinalizerInFin for the guarded variant)
+    g.genFinalizer(fin)
   else:
     # There is no finalizer - the current exception handling context is finished
     # and we move on to search the next one
@@ -10579,13 +10992,7 @@ proc genNodeTryStmt(g: LLGen, n: PNode, load: bool): LLValue =
 
     if not hasCatchAll:
       # Move on to the parent type comparison section
-      var nextCmps = g.f.resumeBlock
-      for i in countdown(g.f.nestedTryStmts.high, 0):
-        if not g.f.nestedTryStmts[i].inExcept:
-          nextCmps = g.f.nestedTryStmts[i].cmps
-          break
-
-      discard g.b.buildBr(nextCmps)
+      discard g.b.buildBr(g.nearestBodyTryCmps())
     else:
       g.b.buildBrFallthrough(tryEnd)
 
@@ -10609,6 +11016,16 @@ proc isDescendant(ancestor, node: PNode): bool =
     seen[cast[int](m)] = true
     for c in m:
       stack.add(c)
+
+proc genInnermostExceptFinalizer(g: LLGen) =
+  ## Run the `finally` of the innermost try when leaving its `except`
+  ## block via `raise` (only when that entry is on top and not already
+  ## running its finalizer).
+  if g.f.nestedTryStmts.len > 0 and g.f.nestedTryStmts[^1].inExcept and
+      not g.f.nestedTryStmts[^1].inFin:
+    let fin = g.f.nestedTryStmts[^1].n.finNode
+    if fin != nil:
+      g.genFinalizer(fin)
 
 proc genNodeRaiseStmt(g: LLGen, n: PNode) =
   # A `raise` that needs a temporary (e.g. `raise f(getCurrentException())`)
@@ -10635,34 +11052,40 @@ proc genNodeRaiseStmt(g: LLGen, n: PNode) =
 
     # Run the finally of the `except` block we're leaving (original behaviour:
     # only when the innermost entry is the except block itself)
-    if g.f.nestedTryStmts.len > 0 and g.f.nestedTryStmts[^1].inExcept and
-        not g.f.nestedTryStmts[^1].inFin:
-      let fin = g.f.nestedTryStmts[^1].n.finNode
-      if fin != nil:
-        discard g.f.startBlock(nil, nil)
-        g.genNode(fin[0])
-        g.f.endBlock()
+    g.genInnermostExceptFinalizer()
 
     if popExcept:
       # A new `raise` that leaves the `except` block we're in must pop the
       # exception being handled from the current exception chain - like at
       # the end of the handler
-      discard g.callCompilerProc("nlvmEndCatch", [], noInvoke = true)
+      g.endCatch()
 
     discard g.callCompilerProc("nlvmRaise", [ax], noReturn = true)
   else:
     # A bare `raise` (reraise) must not pop the exception being handled, as
     # the reraise mechanism reuses the exception from the chain and the
     # outer handler will pop it
-    if g.f.nestedTryStmts.len > 0 and g.f.nestedTryStmts[^1].inExcept and
-        not g.f.nestedTryStmts[^1].inFin:
-      let fin = g.f.nestedTryStmts[^1].n.finNode
-      if fin != nil:
-        discard g.f.startBlock(nil, nil)
-        g.genNode(fin[0])
-        g.f.endBlock()
+    g.genInnermostExceptFinalizer()
 
-    discard g.callCompilerProc("nlvmReraise", [], noReturn = true)
+    # On wasm, emit the reraise as an invoke unwinding to the nearest
+    # enclosing try in its body (skipping the current handler entry) - a
+    # plain call inside this handler's funclet gets wrapped by LLVM in a
+    # catch_all that intercepts the throw with the wrong stack convention.
+    # The Itanium path already emits this as an invoke (to excPad) and
+    # relies on the personality mechanism, so it keeps the plain call.
+    let dispatch =
+      if g.isWasmEH():
+        g.nearestBodyTryPad(g.f.nestedTryStmts.high - 1)
+      else:
+        nil
+    if dispatch != nil:
+      let sym = g.graph.getCompilerProc("nlvmReraise")
+      let f = g.genFunctionWithBody(sym).v
+      discard g.buildInvoke2(
+        f.globalGetValueType(), f, [], g.getUnreachableBlock(), dispatch, ""
+      )
+    else:
+      g.reraise()
 
 proc blockLeave(g: LLGen, howManyTrys: int) =
   var stack = newSeq[LLEhEntry](0)
@@ -10683,16 +11106,33 @@ proc blockLeave(g: LLGen, howManyTrys: int) =
       inc excepts
 
     let fin = tryStmt.n.finNode
+    # Run the finalizer when leaving the try scope through return/break/continue,
+    # whether from the body or from a handler. `inFin` guards against re-running
+    # a finalizer that is already running.
     if fin != nil and not tryStmt.inFin:
-      discard g.f.startBlock(nil, nil)
-      g.genNode(fin[0])
-      g.f.endBlock()
+      g.genFinalizer(fin)
 
   for i in countdown(howManyTrys - 1, 0):
     g.f.nestedTryStmts.add(stack[i])
 
   for i in 1 .. excepts:
-    discard g.callCompilerProc("nlvmEndCatch", [], noInvoke = true)
+    g.endCatch()
+
+# Branch to `target`. When emitting inside a WebAssembly funclet (an except
+# handler's catchpad or a finally's cleanuppad), a plain branch out of the
+# funclet is invalid IR - the funclet region may only be left through its
+# return instruction (catchret). Emit a catchret to a trampoline block that
+# lives outside the funclet and branches on to the real target. This mirrors
+# how clang lowers `return`/`break` from inside a catch block (its `catchret`
+# to a `catchret.dest` block that performs the actual control flow).
+proc genBrOrCatchRet(g: LLGen, target: llvm.BasicBlockRef, n: PNode) =
+  if g.f.funcletPad != nil:
+    let trampoline = g.b.appendBasicBlockInContext(g.lc, g.nn("exit.tramp", n))
+    discard g.b.buildCatchRet(g.f.funcletPad, trampoline)
+    g.b.positionAndMoveToEnd(trampoline)
+    discard g.b.buildBr(target)
+  else:
+    discard g.b.buildBr(target)
 
 proc genNodeReturnStmt(g: LLGen, n: PNode) =
   if (n[0].kind != nkEmpty):
@@ -10700,7 +11140,7 @@ proc genNodeReturnStmt(g: LLGen, n: PNode) =
 
   g.blockLeave(g.f.nestedTryStmts.len)
 
-  discard g.b.buildBr(g.section(g.f, secReturn))
+  g.genBrOrCatchRet(g.section(g.f, secReturn), n)
 
   g.b.positionBuilderAtEnd(g.getDeadBlock())
 
@@ -10733,7 +11173,7 @@ proc genNodeBreakStmt(g: LLGen, n: PNode) =
   let cont = g.b.appendBasicBlockInContext(g.lc, g.nn("block.cont", n))
   if s.exit == nil:
     s.exit = g.b.appendBasicBlockInContext(g.lc, g.nn("block.exit", n))
-  discard g.b.buildBr(s.exit)
+  g.genBrOrCatchRet(s.exit, n)
   g.b.positionBuilderAtEnd(cont)
 
 proc genNodeBlockStmt(g: LLGen, n: PNode) =
@@ -10748,7 +11188,16 @@ proc genNodeBlockStmt(g: LLGen, n: PNode) =
     let scope = g.f.endBlock()
 
     if scope.exit != nil:
-      g.b.buildBrFallthrough(scope.exit)
+      if g.f.funcletPad != nil:
+        # scope.exit is also a catchret destination (some break targets it),
+        # so it lives outside the funclet. Leaving the funclet from here
+        # needs a catchret, and once the builder is at scope.exit it is
+        # outside the funclet region - subsequent code must not carry the
+        # funclet operand bundle or catchret from this pad.
+        g.genBrOrCatchRet(scope.exit, n)
+        g.f.funcletPad = nil
+      else:
+        g.b.buildBrFallthrough(scope.exit)
       g.b.positionAndMoveToEnd(scope.exit)
 
 proc genNodeDiscardStmt(g: LLGen, n: PNode) =
@@ -11055,10 +11504,7 @@ proc newLLGen(
     types: initTable[SigHash, llvm.TypeRef](),
     sigConflicts: initCountTable[SigHash](),
     tgtExportLinkage:
-      if graph.config.target.targetCPU == cpuWasm32:
-        llvm.ExternalLinkage
-      else:
-        llvm.CommonLinkage,
+      if graph.config.isWasmEH(): llvm.ExternalLinkage else: llvm.CommonLinkage,
     lto: lto,
     orc: orc,
   )
@@ -11201,6 +11647,27 @@ proc genLoadLibrary(
       g.callCompilerProc("nimGetProcAddr", [h, g.constCStringPtr(dlsym.name)])
     discard g.b.buildStore(symAddr, dlsym.global)
 
+proc genEntryCall(g: LLGen, f: llvm.ValueRef, unwind: llvm.BasicBlockRef) =
+  ## Call a module init / user `main` function from the entry point. With a
+  ## non-nil `unwind` (wasm top-level catch dispatch) the call is an
+  ## `invoke` so a propagating exception lands in the catchpad; otherwise
+  ## a plain call.
+  if unwind != nil:
+    let thenB = g.b.appendBasicBlockInContext(g.lc, g.nn("top.then"))
+    discard g.b.buildInvoke2(f.globalGetValueType(), f, [], thenB, unwind, "")
+    g.b.positionAndMoveToEnd(thenB)
+  else:
+    discard g.buildCall2(f.globalGetValueType(), f, [], "")
+
+proc genEntryCalls(g: LLGen, isCMain: bool, unwind: llvm.BasicBlockRef) =
+  ## Run all pending module inits, then the user's `main` (the C backend's
+  ## main template does the same, after the module init code).
+  for init in g.inits:
+    g.genEntryCall(init, unwind)
+  g.inits.reset()
+  if isCMain and g.mainProc != nil:
+    g.genEntryCall(g.genFunctionWithBody(g.mainProc).v, unwind)
+
 proc genMain(g: LLGen) =
   let
     # `main` is the regular C library entry point
@@ -11341,12 +11808,35 @@ proc genMain(g: LLGen) =
             cmdLine,
           )
 
-      for init in g.inits:
-        discard g.b.buildCall2(init.globalGetValueType(), init, [], "")
+      if g.isWasmEH() and (g.inits.len > 0 or (isCMain and g.mainProc != nil)):
+        # Top-level wrapper: run the init and main code inside a catch-all
+        # region so an exception that propagates to the top of the stack is
+        # reported via unhandledException ("Error: unhandled exception: ...")
+        # instead of trapping at the module boundary.
+        g.setWasmEhFuncAttrs(main)
 
-      g.inits.reset()
+        let
+          cur = g.b.getInsertBlock()
+          topDispatch = g.b.appendBasicBlockInContext(g.lc, g.nn("top.dispatch"))
+          topCatch = g.b.appendBasicBlockInContext(g.lc, g.nn("top.catch"))
 
-      discard g.b.buildBr(g.section(f, secReturn))
+        g.b.positionAndMoveToEnd(topDispatch)
+        let topSw = g.emitCatchSwitch(nil, nil, topCatch, g.nn("top.sw"))
+
+        g.b.positionAndMoveToEnd(topCatch)
+        let topCpi = g.emitCatchPad(topSw, g.nn("top.cpi"))
+        g.f.funcletPad = topCpi
+        let exn = g.getWasmException(topCpi, g.nn("top.exn"))
+        discard g.callCompilerProc("unhandledException", [exn], noInvoke = true)
+        discard g.b.buildUnreachable()
+        g.f.funcletPad = nil
+
+        g.b.positionAndMoveToEnd(cur)
+        g.genEntryCalls(isCMain, topDispatch)
+        discard g.b.buildBr(g.section(f, secReturn))
+      else:
+        g.genEntryCalls(isCMain, nil)
+        discard g.b.buildBr(g.section(f, secReturn))
 
     g.withBlock(g.section(f, secReturn)):
       if g.d != nil:
@@ -11430,7 +11920,17 @@ proc runOptimizers(g: LLGen) =
       else:
         "<O0>"
 
-    error = runPasses(g.m, kind & level, g.tm, options)
+  # WebAssembly funclet EH: the WasmEHPrepare and WinEHPrepare passes are not
+  # added to the default pipeline; run them explicitly before optimization so
+  # the catchpad/cleanuppad structure is prepared for the wasm backend.
+  if g.isWasmEH():
+    let prepError = runPasses(g.m, "wasm-eh-prepare", g.tm, options)
+    if prepError != nil:
+      let err = getErrorMessage(prepError)
+      g.config.internalError($err)
+      disposeErrorMessage(err)
+
+  let error = runPasses(g.m, kind & level, g.tm, options)
 
   if error != nil:
     let err = getErrorMessage(error)
@@ -11591,6 +12091,14 @@ proc myProcess(b: PPassContext, n: PNode): PNode =
   if sfInjectDestructors in m.sym.flags:
     transformedN = injectDestructorCalls(g.graph, g.idgen, m.sym, transformedN)
 
+  # The main module's `main` proc is passed to the pipeline individually (the
+  # module body itself is empty) - remember it so the generated entry point
+  # can call it, like the C backend's main template does.
+  if sfMainModule in m.sym.flags and n.kind in {nkProcDef, nkFuncDef}:
+    let s = n[namePos].sym
+    if s.name.s == "main" and s.skipGenericOwner.kind == skModule:
+      g.mainProc = s
+
   g.withModule(m):
     let initFunc = g.getInitFunc()
     g.withFunc(initFunc):
@@ -11720,6 +12228,19 @@ proc myClose(graph: ModuleGraph, b: PPassContext, n: PNode): PNode =
   if not g.config.isBpfTarget():
     g.genMain()
 
+  # Emit a stub definition of the wasm personality function so the linker
+  # doesn't strip the EH code (the function is name-classified only, never
+  # actually called with a catch-all catchpad [null]). Runs after genMain:
+  # the top-level EH wrapper there can be the only user of the personality
+  # (e.g. a program with a bare top-level `raise` and no try/except anywhere).
+  if g.isWasmEH() and g.wasmPersonalityFn != nil:
+    let pf = g.newLLFunc(g.wasmPersonalityFn, nil)
+    let pb = appendBasicBlockInContext(g.lc, pf.f, "entry")
+    g.withFunc(pf):
+      g.withBlock(pb):
+        discard g.b.buildRet(llvm.constInt(g.int32Ty, 0.culonglong, llvm.False))
+    g.wasmPersonalityFn.setLinkage(llvm.WeakAnyLinkage)
+
   if not g.registrar.isNil:
     g.withFunc(g.registrar):
       if g.f.ds != nil:
@@ -11784,10 +12305,14 @@ proc myOpen(graph: ModuleGraph, s: PSym, idgen: IdGenerator): PPassContext =
   if graph.backend == nil:
     var lto =
       if graph.config.useBuiltinLinker() and
-          {optOptimizeSize, optOptimizeSpeed} * graph.config.options != {}:
+          {optOptimizeSize, optOptimizeSpeed} * graph.config.options != {} and
+          not graph.config.isWasmEH():
         # TODO investigate thin LTO mode which is probably faster
         LtoKind.Full
       else:
+        # Wasm EH: LTO inlines raising calls into try bodies and drops the
+        # try_table that would catch the throw, so release builds trap in
+        # _Unwind_RaiseException. Wasm targets never use LTO.
         LtoKind.None
 
     # Initialize LLVM
@@ -11824,6 +12349,15 @@ proc myOpen(graph: ModuleGraph, s: PSym, idgen: IdGenerator): PPassContext =
             llvmArgs.add("-mcpu=" & part[7 ..^ 1])
           else:
             llvmArgs.add(part)
+
+      if graph.config.isWasmEH():
+        # WebAssembly only supports the funclet EH model; enable its pipeline.
+        # Emit the standardized exception-handling proposal (try_table /
+        # throw_ref / ...).
+        llvmArgs.add("-mattr=+exception-handling")
+        llvmArgs.add("-wasm-use-legacy-eh=false")
+        llvmArgs.add("-wasm-enable-eh")
+        llvmArgs.add("-exception-model=wasm")
 
       if llvmArgs.len() > 1:
         let arr = allocCStringArray(llvmArgs)
