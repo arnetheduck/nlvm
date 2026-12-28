@@ -147,6 +147,8 @@ type
 
     sigConflicts: CountTable[SigHash]
 
+    nimStringV2Sym: PSym ## Cached `NimStringV2` type sym (see isNimStringV2Type)
+
     # Debug stuff
     dfiles: Table[int, llvm.MetadataRef]
     dtypes: array[TTypeKind, llvm.MetadataRef]
@@ -1213,6 +1215,18 @@ proc isObjLackingTypeField(typ: PType): bool =
   (typ.kind == tyObject) and
     ((tfFinal in typ.flags) and (typ.baseClass == nil) or isPureObject(typ))
 
+proc isNimStringV2Type(g: LLGen, t: PType): bool =
+  ## The object representation of `string` (the type behind the magic
+  ## NewString/NewStringOfCap procs). Compare by `PSym` identity, not by
+  ## name: a name check would also match an unrelated user type that
+  ## happens to be called `NimStringV2`, flipping the sret convention
+  ## on one side of a call only.
+  if t.sym == nil:
+    return false
+  if g.nimStringV2Sym == nil:
+    g.nimStringV2Sym = g.graph.getCompilerProc("NimStringV2")
+  g.nimStringV2Sym != nil and t.sym == g.nimStringV2Sym
+
 proc isInvalidReturnType(g: LLGen, rettype: PType): bool =
   # Large return types lead to inefficient codegen, so we avoid them here - the
   # cgen also points out that types with refs in them need special treatment -
@@ -1239,7 +1253,7 @@ proc isInvalidReturnType(g: LLGen, rettype: PType): bool =
       # as well.
       g.isLargeType(g.llType(t)) or containsGarbageCollectedRef(t) or
         (t.kind == tyObject and not isObjLackingTypeField(t)) or
-        (t.kind == tyObject and t.sym != nil and t.sym.name.s == "NimStringV2")
+        (t.kind == tyObject and g.isNimStringV2Type(t))
     else:
       # With the destructor-based MM, `string`/`seq` not "large" by
       # isLargeType's >2-pointer rule, so they would be returned by value.
