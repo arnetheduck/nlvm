@@ -547,6 +547,14 @@ proc nimCreateTargetMachine*(
 
 proc nimSetFunctionAttributes*(F: ValueRef) {.importc: "LLVMNimSetFunctionAttributes".}
 
+proc nimSetFuncletBundle*(
+  call: ValueRef, pad: ValueRef
+): ValueRef {.importc: "LLVMNimSetFuncletBundle".}
+
+proc nimRunWinEHPassDemoteCatchSwitch*(
+  m: ModuleRef
+) {.importc: "LLVMNimRunWinEHPassDemoteCatchSwitch".}
+
 # A few helpers to make things more smooth
 
 proc `$`*(v: ValueRef): string =

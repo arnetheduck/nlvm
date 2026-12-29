@@ -1,13 +1,19 @@
+#include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DIBuilder.h"
 #include "llvm/IR/DebugInfo.h"
+#include "llvm/IR/Instructions.h"
 #include "llvm/IR/Module.h"
 
 #include "llvm/Support/CodeGen.h"
+#include "llvm/Support/CommandLine.h"
 #include "llvm/Support/LLVMDriver.h"
 
 #include "llvm/CodeGen/CommandFlags.h"
+#include "llvm/CodeGen/MachineFunctionPass.h"
+#include "llvm/CodeGen/WinEHPrepare.h"
 #include "llvm/MC/TargetRegistry.h"
+#include "llvm/Passes/PassBuilder.h"
 #include "llvm/Target/CodeGenCWrappers.h"
 #include "llvm/Target/TargetMachine.h"
 
@@ -140,9 +146,39 @@ LLVMNimCreateTargetMachine(LLVMTargetRef T, const char *TT,
   }
 
   TargetOptions opt = codegen::InitTargetOptionsFromCodeGenFlags(Triple(TT));
-  return wrap(unwrap(T)->createTargetMachine(Triple(TT), codegen::getCPUStr(),
+  // Wasm EH: the -exception-model=wasm and -wasm-enable-eh options are not
+  // parsed by the C API's parseCommandLineOptions (unknown clang flags cause
+  // the parser to fail before reaching them). Set the exception model
+  // directly for wasm targets.
+  Triple TheTriple(TT);
+  if (TheTriple.isWasm())
+    opt.ExceptionModel = ExceptionHandling::Wasm;
+  return wrap(unwrap(T)->createTargetMachine(TheTriple, codegen::getCPUStr(),
                                              codegen::getFeaturesStr(), opt, RM,
                                              CM, OL, JIT));
+}
+
+// Attach a "funclet" operand bundle to a call/invoke, pointing at the given
+// funclet pad (catchpad/cleanuppad token). Required by the WebAssembly funclet
+// EH pipeline: WinEHPrepare::removeImplausibleInstructions deletes any
+// non-intrinsic call inside a funclet region that lacks a matching bundle.
+// Returns the (possibly new) call: adding a bundle to a call that lacks one
+// clones it and erases the original, so the caller must use the returned
+// value, not the one it passed in.
+extern "C" LLVMValueRef LLVMNimSetFuncletBundle(LLVMValueRef Call,
+                                               LLVMValueRef Pad) {
+  auto *CB = llvm::unwrap<llvm::CallBase>(Call);
+  llvm::OperandBundleDef OB("funclet",
+                            llvm::ArrayRef<llvm::Value *>(
+                                {llvm::unwrap<llvm::Value>(Pad)}));
+  auto *NewCall = llvm::CallBase::addOperandBundle(
+      CB, llvm::LLVMContext::OB_funclet, OB, CB->getIterator());
+  if (NewCall != CB) {
+    NewCall->copyMetadata(*CB);
+    CB->replaceAllUsesWith(NewCall);
+    CB->eraseFromParent();
+  }
+  return wrap(NewCall);
 }
 
 extern "C" void LLVMNimSetFunctionAttributes(LLVMValueRef FV) {
@@ -159,4 +195,19 @@ extern "C" int LLVMNimClangMain(int argc, char **argv) {
   // In this case, skip Nim's command-line parsing and call clang_main directly
   // with the original arguments to avoid parseopt splitting short options.
   return clang_main(argc, argv, {argv[0], nullptr, false});
+}
+
+// Run WinEHPrepare with DemoteCatchSwitchPHIOnly=true on all functions in
+// the module. This is needed for wasm EH: the catchswitch instruction is not
+// lowered by SelectionDAG, so it must be removed before ISel. The C API's
+// runPasses can't pass parameters to function passes, so we call the pass
+// directly here.
+extern "C" void LLVMNimRunWinEHPassDemoteCatchSwitch(LLVMModuleRef M) {
+  auto *Mod = llvm::unwrap(M);
+  llvm::WinEHPreparePass P(/*DemoteCatchSwitchPHIOnly=*/true);
+  llvm::FunctionAnalysisManager FAM;
+  for (auto &F : *Mod) {
+    if (!F.isDeclaration())
+      P.run(F, FAM);
+  }
 }
