@@ -97,10 +97,10 @@ lib/nim/koch$(EXE): $(LLVM_DEP)
 $(NIMC): $(NIM_DLLS) lib/nim/koch$(EXE) lib/nim/compiler/*.nim
 	cd lib/nim && ./koch boot $(NIMFLAGS) -d:release --passc:-fPIC --passl:-fPIC $(STACK_LDFLAG)
 
-$(NLVMC): $(NIMC) lib/nim/compiler/*.nim  nlvm/*.nim llvm/*.nim lib/nlvm/*
+$(NLVMC): $(NIMC) lib/nim/compiler/*.nim  nlvm/*.nim llvm/*.nim llvm/wrapper.cc lib/nlvm/*
 	cd nlvm && time ../$(NIMC) $(NIMFLAGS) $(NLVMCFLAGS) $(STACK_LDFLAG) c nlvm
 
-$(NLVMR): $(NIMC) lib/nim/compiler/*.nim  nlvm/*.nim llvm/*.nim lib/nlvm/*
+$(NLVMR): $(NIMC) lib/nim/compiler/*.nim  nlvm/*.nim llvm/*.nim llvm/wrapper.cc lib/nlvm/*
 	cd nlvm && time ../$(NIMC) $(NIMFLAGS) -d:release $(NLVMCFLAGS) $(STACK_LDFLAG) -o:nlvmr$(EXE) c nlvm
 
 nlvm/nlvm.ll: $(NLVMC) nlvm/*.nim llvm/*.nim lib/nlvm/*

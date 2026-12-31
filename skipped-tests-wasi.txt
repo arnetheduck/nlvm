@@ -483,7 +483,6 @@ tests/manyloc/standalone/barebone.nim c # Unclassified / reCodeNotFound
 tests/metatype/ttypedesc1.nim c # Compiler/error / reExitcodesDiffer
 tests/metatype/ttypetraits.nim c # Compiler/error / reExitcodesDiffer
 tests/method/t20515.nim c # Unclassified / reMsgsDiffer | reExitcodesDiffer
-tests/method/tmethod_issues.nim c --mm:arc # LLVM IR / reNimcCrash
 tests/misc/t15955.nim c # Compiler/error / reNimcCrash
 tests/misc/t17286.nim c # Assertion / reNimcCrash
 tests/misc/t18077.nim c # Compiler/error / reNimcCrash

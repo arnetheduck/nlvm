@@ -2,7 +2,7 @@ import
   std/[os, osproc, strformat, strutils, sequtils],
   compiler/[extccomp, lineinfos, msgs, options, platform, pathutils],
   llvm/llvm,
-  ./[llplatform]
+  ./[llpassman, llplatform]
 
 iterator passLinkOptions(opts: openArray[string]): string =
   var passNext = false
@@ -83,7 +83,7 @@ proc printFileName(conf: ConfigRef, file, target: string): string =
   except CatchableError:
     file
 
-proc linkGNU(conf: ConfigRef, target: string) =
+proc linkGNU(conf: ConfigRef, target: string, lto: LtoKind) =
   # This function emulates the clang linker driver which emulates gcc which
   # builds on 50 years os accumulated technical debt in the linker tooling
   # space!
@@ -103,6 +103,9 @@ proc linkGNU(conf: ConfigRef, target: string) =
 
   var args: seq[string]
   args.add "ld.lld"
+  # Full LTO: run the post-link pipeline over the Nim bitcode and
+  # any -flto=full C objects at the level matching --opt.
+  args.add lldLtoArgs(conf, lto)
 
   let
     isLinux = conf.target.targetOS in {osLinux, osAndroid}
@@ -347,7 +350,7 @@ proc linkGNU(conf: ConfigRef, target: string) =
     rawMessage(conf, errGenerated, "linking failed")
     quit(1)
 
-proc linkMingw(conf: ConfigRef, target: string) =
+proc linkMingw(conf: ConfigRef, target: string, lto: LtoKind) =
   # https://github.com/llvm/llvm-project/blob/llvmorg-21.1.8/clang/lib/Driver/ToolChains/MinGW.cpp#L103
 
   # As in linkGnu: standalone targets have an "unknown" OS in their triple,
@@ -362,6 +365,10 @@ proc linkMingw(conf: ConfigRef, target: string) =
 
   var args: seq[string]
   args.add "ld.lld"
+  # The COFF driver does not accept --lto=full (ELF-only); --lto-O<n>
+  # alone enables LTO, as with wasm-ld.
+  if lto == ltoFull:
+    args.add "--lto-O" & $ltoLevel(conf)
 
   args.add linkOpts.filterIt(it.startsWith("--sysroot"))
   args.add linkOpts.filterIt(it == "-s")
@@ -522,11 +529,14 @@ proc linkMingw(conf: ConfigRef, target: string) =
     rawMessage(conf, errGenerated, "linking failed")
     quit(1)
 
-proc linkWasm(conf: ConfigRef, target: string) =
+proc linkWasm(conf: ConfigRef, target: string, lto: LtoKind) =
   # https://github.com/llvm/llvm-project/blob/llvmorg-22.1.8/clang/lib/Driver/ToolChains/WebAssembly.cpp#L82
   var args: seq[string]
 
   args.add "wasm-ld"
+  # wasm-ld has no `--lto=full` flag; `--lto-O<n>` alone enables LTO.
+  if lto == ltoFull:
+    args.add "--lto-O" & $ltoLevel(conf)
 
   let
     exeFile = conf.getOutFile(conf.outFile, "wasm")
@@ -725,18 +735,20 @@ proc callBuiltinClang*(
 
   clangMain(cmd)
 
-proc callBuiltinClang*(conf: ConfigRef) =
+proc callBuiltinClang*(conf: ConfigRef, lto: LtoKind) =
   let triple = conf.toTriple()
   conf.cCompiler = ccClang
 
   for idx, cfile in conf.toCompile.mpairs:
     if CfileFlag.Cached notin cfile.flags:
       # TODO multiple workers via "nlvm cc"
-      let args = parseCmdLine(conf.getCompileCFileCmd(cfile))
+      # Append after getCompileCFileCmd's own flags so an explicit
+      # -flto/-O from the user is superseded by the LTO level.
+      let args = parseCmdLine(conf.getCompileCFileCmd(cfile)) & clangLtoArgs(conf, lto)
       doAssert conf.callBuiltinClang(args[1 ..^ 1], triple) == 0
       cfile.flags.incl CfileFlag.Cached
 
-proc lllink*(conf: ConfigRef, target: string) =
+proc lllink*(conf: ConfigRef, target: string, lto: LtoKind) =
   # When we're linking binaries on windows / mingw, it's pretty annoying to have
   # dependency on the C compiler runtime - we'll link it statically for now -
   # perhaps there's a more elegant way to do this in the future
@@ -748,14 +760,14 @@ proc lllink*(conf: ConfigRef, target: string) =
     conf.globalOptions.incl optNoLinking
 
     if conf.useBuiltinCC():
-      callBuiltinClang(conf)
+      callBuiltinClang(conf, lto)
     else:
       callCCompiler(conf)
 
     conf.globalOptions.excl optNoLinking
 
     if conf.target.targetCPU == cpuWasm32:
-      linkWasm(conf, target)
+      linkWasm(conf, target, lto)
       return
 
     if conf.cCompiler in {ccGcc, ccLLVM_Gcc, ccCLang}:
@@ -763,9 +775,9 @@ proc lllink*(conf: ConfigRef, target: string) =
       # (mingw/PE) toolchain.
       if conf.target.targetOS == osWindows or
           (conf.target.targetOS == osStandalone and defined(windows)):
-        linkMingw(conf, target)
+        linkMingw(conf, target, lto)
       else:
-        linkGnu(conf, target)
+        linkGnu(conf, target, lto)
       return
 
     if conf.cCompiler in {ccVcc, ccClangCl}:

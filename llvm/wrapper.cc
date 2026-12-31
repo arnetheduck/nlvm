@@ -1,9 +1,14 @@
+#include "llvm/Analysis/ModuleSummaryAnalysis.h"
+#include "llvm/Bitcode/BitcodeWriterPass.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DIBuilder.h"
 #include "llvm/IR/DebugInfo.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/PassManager.h"
+#include "llvm/Support/FileSystem.h"
+#include "llvm/Support/raw_os_ostream.h"
 
 #include "llvm/Support/CodeGen.h"
 #include "llvm/Support/CommandLine.h"
@@ -180,6 +185,47 @@ extern "C" LLVMValueRef LLVMNimSetFuncletBundle(LLVMValueRef Call,
   }
   return wrap(NewCall);
 }
+
+extern "C" int LLVMNimWriteLTBitcodeToFile(LLVMModuleRef MRef,
+                                            const char *Path) {
+  // Write bitcode prepared for full LTO, mirroring clang's
+  // EmitAssemblyHelper regular-LTO path (BackendUtil.cpp): set the
+  // ThinLTO/EnableSplitLTOUnit/UnifiedLTO module flags and emit the
+  // module summary index via BitcodeWriterPass. Plain
+  // LLVMWriteBitcodeToFile writes no summary, and ld.lld --lto=full
+  // rejects such modules as incompatible (unified LTO is mandatory
+  // in LLVM 23); the `lto-pre-link` pipeline alone does not restore
+  // the summary either.
+  Module *M = reinterpret_cast<Module *>(MRef);
+  if (!M->getModuleFlag("ThinLTO"))
+    M->addModuleFlag(Module::Error, "ThinLTO", uint32_t(0));
+  if (!M->getModuleFlag("EnableSplitLTOUnit"))
+    M->addModuleFlag(Module::Error, "EnableSplitLTOUnit", uint32_t(1));
+  if (!M->getModuleFlag("UnifiedLTO"))
+    M->addModuleFlag(Module::Error, "UnifiedLTO", uint32_t(1));
+
+  std::error_code EC;
+  raw_fd_ostream OS(Path, EC, sys::fs::OF_None);
+  if (EC)
+    return 1;
+
+  ModulePassManager MPM;
+  MPM.addPass(BitcodeWriterPass(OS, false, /*EmitSummaryIndex=*/true));
+  // Register the full analysis set and cross-register the proxies,
+  // mirroring LLVMRunPasses: ModuleSummaryIndexAnalysis queries
+  // PassInstrumentationAnalysis and the inner analysis managers.
+  LoopAnalysisManager LAM;
+  FunctionAnalysisManager FAM;
+  CGSCCAnalysisManager CGAM;
+  ModuleAnalysisManager MAM;
+  PassBuilder PB;
+  PB.registerLoopAnalyses(LAM);
+  PB.registerFunctionAnalyses(FAM);
+  PB.registerCGSCCAnalyses(CGAM);
+  PB.registerModuleAnalyses(MAM);
+  PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
+  MPM.run(*M, MAM);
+  return 0;}
 
 extern "C" void LLVMNimSetFunctionAttributes(LLVMValueRef FV) {
   auto F = unwrap<llvm::Function>(FV);

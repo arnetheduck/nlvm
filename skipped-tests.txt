@@ -258,7 +258,6 @@ tests/ic/tunusedresultcapture_temp.nim c # Compiler/error / reNimcCrash
 tests/ic/tvolatileglobal_temp.nim c # Compiler/error / reNimcCrash
 tests/iter/t25287.nim c --mm:orc # Unclassified / reCodeNotFound
 tests/iter/t25287.nim c --mm:refc # Unclassified / reCodeNotFound
-tests/iter/tshallowcopy_closures.nim c --mm:refc # Unclassified / reCodeNotFound
 tests/js/tcastfloatbits.nim c  -d:release --jsbigint64:off # Assertion / reExitcodesDiffer
 tests/js/tcastfloatbits.nim c  -d:release --jsbigint64:on # Assertion / reExitcodesDiffer
 tests/let/timportc.nim c # Pragmas/{.emit.} / reNimcCrash
@@ -268,8 +267,7 @@ tests/manyloc/keineschweine/keineschweine.nim c # Compiler/error / reNimcCrash
 tests/manyloc/nake/nakefile.nim c # Compiler/error / reNimcCrash
 tests/manyloc/standalone2/tavr.nim c # Compiler/internal / reNimcCrash
 tests/manyloc/standalone/barebone.nim c # Unclassified / reCodeNotFound
-tests/method/tmethod_issues.nim c --mm:arc # LLVM IR / reNimcCrash
-tests/method/tmethod_issues.nim c --mm:refc # LLVM IR / reNimcCrash
+tests/method/tmethod_issues.nim c --mm:arc # Runtime Crash / reExitcodesDiffer
 tests/misc/t15955.nim c # Assertion / reExitcodesDiffer
 tests/misc/t17286.nim c # Assertion / reNimcCrash
 tests/misc/t18077.nim c # Compiler/error / reNimcCrash
@@ -313,6 +311,8 @@ tests/stdlib/tposixscalars.nim c --mm:orc # Pragmas/{.emit.} / reNimcCrash
 tests/stdlib/tposixscalars.nim c --mm:refc # Pragmas/{.emit.} / reNimcCrash
 tests/stdlib/tsharedtable.nim c --mm:orc # Runtime Crash / reExitcodesDiffer
 tests/stdlib/tsharedtable.nim c --mm:refc # Runtime Crash / reExitcodesDiffer
+tests/stdlib/tsocketstreams.nim c --mm:orc # Compiler/error / reExitcodesDiffer
+tests/stdlib/tsocketstreams.nim c --mm:refc # Compiler/error / reExitcodesDiffer
 tests/stdlib/tssl.nim c --mm:orc # Compiler/error / reExitcodesDiffer
 tests/stdlib/tssl.nim c --mm:refc # Compiler/error / reExitcodesDiffer
 tests/stdlib/tstackframes.nim c # Pragmas/{.emit.} / reExitcodesDiffer
@@ -341,7 +341,7 @@ tests/template/tcallsitelineinfo.nim c # Compiler/error / reOutputsDiffer
 tests/template/tidentconcatenations.nim c # Pragmas/{.emit.} / reNimcCrash
 tests/testament/ticoptions.nim c # Assertion / reExitcodesDiffer
 tests/testament/tjoinable.nim c # Assertion / reExitcodesDiffer
-tests/testament/tshould_not_work.nim c # Linker / reExitcodesDiffer
+tests/testament/tshould_not_work.nim c # Assertion / reExitcodesDiffer
 tests/threads/t26354.nim c  --threads:on -d:release --mm:orc # Unclassified / reCodeNotFound
 tests/threads/t26354.nim c  --threads:on -d:release --mm:refc # Unclassified / reCodeNotFound
 tests/threads/t26354.nim c  --threads:on --mm:orc # Unclassified / reCodeNotFound

@@ -555,6 +555,10 @@ proc nimRunWinEHPassDemoteCatchSwitch*(
   m: ModuleRef
 ) {.importc: "LLVMNimRunWinEHPassDemoteCatchSwitch".}
 
+proc nimWriteLTBitcodeToFile*(
+  m: ModuleRef, path: cstring
+): cint {.importc: "LLVMNimWriteLTBitcodeToFile".}
+
 # A few helpers to make things more smooth
 
 proc `$`*(v: ValueRef): string =
