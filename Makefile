@@ -167,9 +167,15 @@ endef
 wine-no-crash-dialog:
 	WINEDEBUG=-all wine reg add 'HKCU\Software\Wine\WineDbg' /v ShowCrashDialog /t REG_DWORD /d 0 /f >/dev/null 2>&1 || true
 
+# Wine runs under LIBGL_ALWAYS_SOFTWARE=1 / WINEDEBUG=-all: without them
+# every wine64 startup prints MESA-EGL/wine debug spew into the test's
+# captured output (worse under parallel runs, when DRI fds race), which
+# turned otherwise-passing tests into spurious reOutputsDiffer failures.
+WINE_ENV := LIBGL_ALWAYS_SOFTWARE=1 WINEDEBUG=-all
+
 .PHONY: run-testament-wine
 run-testament-wine: $(NLVMR) lib/nim/testament/testament$(EXE) wine-no-crash-dialog
-	$(call run-cross-testament,windows,amd64,wine64,testresults-win,--skipFrom:../../skipped-tests-wine.txt)
+	$(WINE_ENV) $(call run-cross-testament,windows,amd64,wine64,testresults-win,--skipFrom:../../skipped-tests-wine.txt)
 
 .PHONY: run-testament-wasi
 run-testament-wasi: $(NLVMR) lib/nim/testament/testament$(EXE)
@@ -188,7 +194,7 @@ update-skipped: run-testament-noskip
 # Regenerate the cross-target skip lists (run without --skipFrom first)
 .PHONY: update-skipped-wine
 update-skipped-wine: $(NLVMR) lib/nim/testament/testament$(EXE) wine-no-crash-dialog
-	-$(call run-cross-testament,windows,amd64,wine64,testresults-win,)
+	-$(WINE_ENV) $(call run-cross-testament,windows,amd64,wine64,testresults-win,)
 	@-$(call classify-to-skipped,lib/nim/testresults-win,skipped-tests-wine.txt)
 
 .PHONY: update-skipped-wasi

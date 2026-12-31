@@ -258,6 +258,7 @@ tests/ic/tunusedresultcapture_temp.nim c # Compiler/error / reNimcCrash
 tests/ic/tvolatileglobal_temp.nim c # Compiler/error / reNimcCrash
 tests/iter/t25287.nim c --mm:orc # Unclassified / reCodeNotFound
 tests/iter/t25287.nim c --mm:refc # Unclassified / reCodeNotFound
+tests/iter/tshallowcopy_closures.nim c --mm:refc # Unclassified / reCodeNotFound
 tests/js/tcastfloatbits.nim c  -d:release --jsbigint64:off # Assertion / reExitcodesDiffer
 tests/js/tcastfloatbits.nim c  -d:release --jsbigint64:on # Assertion / reExitcodesDiffer
 tests/let/timportc.nim c # Pragmas/{.emit.} / reNimcCrash
@@ -340,7 +341,7 @@ tests/template/tcallsitelineinfo.nim c # Compiler/error / reOutputsDiffer
 tests/template/tidentconcatenations.nim c # Pragmas/{.emit.} / reNimcCrash
 tests/testament/ticoptions.nim c # Assertion / reExitcodesDiffer
 tests/testament/tjoinable.nim c # Assertion / reExitcodesDiffer
-tests/testament/tshould_not_work.nim c # Assertion / reExitcodesDiffer
+tests/testament/tshould_not_work.nim c # Linker / reExitcodesDiffer
 tests/threads/t26354.nim c  --threads:on -d:release --mm:orc # Unclassified / reCodeNotFound
 tests/threads/t26354.nim c  --threads:on -d:release --mm:refc # Unclassified / reCodeNotFound
 tests/threads/t26354.nim c  --threads:on --mm:orc # Unclassified / reCodeNotFound

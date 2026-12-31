@@ -5,91 +5,33 @@ lib/nimrtl.nim c  -d:nimDebugDlOpen --gc:boehm --outdir:tests/dll # Compiler/err
 lib/pure/selectors.nim c # Compiler/error / reNimcCrash
 tests/align/talign.nim c --mm:orc # Unclassified / reCodeNotFound
 tests/align/talign.nim c --mm:refc -d:useGcAssert -d:useSysAssert # Unclassified / reCodeNotFound
-tests/arc/t14383.nim c # Unclassified / reExeNotFound
-tests/arc/t14472.nim c # Unclassified / reExeNotFound
-tests/arc/t14864.nim c # Unclassified / reExeNotFound
-tests/arc/t15909.nim c # Unclassified / reExeNotFound
-tests/arc/t17025.nim c # Unclassified / reExeNotFound
-tests/arc/t18971.nim c # Unclassified / reExeNotFound
-tests/arc/t19364.nim c # Unclassified / reExeNotFound
-tests/arc/t23267_result.nim c --mm:arc # Unclassified / reExeNotFound
-tests/arc/t23267_result.nim c --mm:orc # Unclassified / reExeNotFound
-tests/arc/t25850.nim c # Unclassified / reExeNotFound
 tests/arc/t26172.nim c --mm:orc # Unclassified / reCodeNotFound
 tests/arc/t9650.nim c --gc:arc # Runtime Crash / reExitcodesDiffer
-tests/arc/tamemfiles.nim c # Unclassified / reExeNotFound
-tests/arc/tamodule.nim c # Unclassified / reExeNotFound
-tests/arc/tarcmisc.nim c # Unclassified / reExeNotFound
-tests/arc/tasyncawait.nim c # Unclassified / reExeNotFound
-tests/arc/tasyncleak2.nim c # Unclassified / reExeNotFound
-tests/arc/tasyncleak3.nim c # Unclassified / reExeNotFound
-tests/arc/tasyncleak4.nim c # Unclassified / reExeNotFound
-tests/arc/tasyncleak.nim c # Memory/count / reExeNotFound
-tests/arc/tasyncorc.nim c # Unclassified / reExeNotFound
-tests/arc/tcaseobjcopy.nim c # Unclassified / reExeNotFound
-tests/arc/tcaseobj.nim c # Unclassified / reExeNotFound
-tests/arc/tclosureiter.nim c # Memory/count / reExeNotFound
-tests/arc/tcomputedgotocopy.nim c # Unclassified / reExeNotFound
-tests/arc/tcomputedgoto.nim c # Unclassified / reExeNotFound
-tests/arc/tcontrolflow.nim c # Unclassified / reExeNotFound
-tests/arc/tcursor_field_obj_constr.nim c # Unclassified / reExeNotFound
-tests/arc/tcursorloop.nim c # Unclassified / reExeNotFound
-tests/arc/tcursor_on_localvar.nim c # Unclassified / reExeNotFound
-tests/arc/tcustomtrace.nim c # Unclassified / reExeNotFound
-tests/arc/tdeepcopy.nim c # Unclassified / reExeNotFound
-tests/arc/tdestroy_in_loopcond.nim c # Unclassified / reExeNotFound
-tests/arc/tdistinct_for_nodup.nim c # Unclassified / reExeNotFound
-tests/arc/tdup.nim c # Unclassified / reExeNotFound
-tests/arc/texceptions.nim c # Unclassified / reExeNotFound
-tests/arc/texplicit_sink.nim c # Unclassified / reExeNotFound
-tests/arc/tfuncobj.nim c # Unclassified / reExeNotFound
-tests/arc/thamming_orc.nim c # Memory/count / reExeNotFound
-tests/arc/thamming_thinout.nim c # Unclassified / reExeNotFound
+tests/arc/tasyncleak.nim c # Memory/count / reOutputsDiffer
+tests/arc/tclosureiter.nim c # Memory/count / reOutputsDiffer
+tests/arc/tdeepcopy.nim c # Unclassified / reOutputsDiffer
+tests/arc/tdestroy_in_loopcond.nim c # Unclassified / reOutputsDiffer
+tests/arc/thamming_orc.nim c # Memory/count / reOutputsDiffer
 tests/arc/thard_alignment.nim c # Linker / reNimcCrash
-tests/arc/thavlak_orc_stress.nim c # Unclassified / reExeNotFound
-tests/arc/theavy_recursion.nim c # Unclassified / reExeNotFound
-tests/arc/tkeys_lent.nim c # Unclassified / reExeNotFound
-tests/arc/tmarshal.nim c # Unclassified / reExeNotFound
-tests/arc/tmovebugcopy.nim c # Unclassified / reExeNotFound
-tests/arc/tmovebug.nim c # Unclassified / reExeNotFound
+tests/arc/tmarshal.nim c # Unclassified / reOutputsDiffer
 tests/arc/tmove_from_ref.nim c --mm:arc -d:useMalloc --reportLargeStackObjects:1000000 --warningAsError:LargeStackObject:on # Runtime Crash / reExitcodesDiffer
 tests/arc/tmove_from_ref.nim c --mm:orc --reportLargeStackObjects:1000000 --warningAsError:LargeStackObject:on # Runtime Crash / reExitcodesDiffer
-tests/arc/tnewseq_legacy.nim c # Memory/count / reExeNotFound
+tests/arc/tnewseq_legacy.nim c # Memory/count / reOutputsDiffer
 tests/arc/tnodestroyexplicithook.nim c # Unclassified / reCodeNotFound
-tests/arc/top_no_cursor2.nim c # Unclassified / reExeNotFound
-tests/arc/topt_cursor2.nim c # Unclassified / reExeNotFound
-tests/arc/topt_cursor.nim c # Unclassified / reExeNotFound
-tests/arc/topt_no_cursor.nim c # Unclassified / reExeNotFound
-tests/arc/topt_refcursors.nim c # Unclassified / reExeNotFound
-tests/arc/topt_wasmoved_destroy_pairs.nim c # Unclassified / reExeNotFound
-tests/arc/torc_basic_test.nim c # Unclassified / reExeNotFound
-tests/arc/torcbench.nim c # Unclassified / reExeNotFound
-tests/arc/torcmisc.nim c # Unclassified / reExeNotFound
-tests/arc/torc_selfcycles.nim c # Unclassified / reExeNotFound
-tests/arc/trepr.nim c # Unclassified / reExeNotFound
-tests/arc/trtree.nim c # Unclassified / reExeNotFound
-tests/arc/tstrformat.nim c # Unclassified / reExeNotFound
+tests/arc/torc_basic_test.nim c # Unclassified / reOutputsDiffer
 tests/arc/tstring_overflow.nim c --mm:orc -d:danger --strings:sso # Compiler/internal / reNimcCrash
 tests/arc/tstring_overflow.nim c --mm:orc --strings:sso # Compiler/internal / reNimcCrash
-tests/arc/tthread.nim c # Unclassified / reExeNotFound
-tests/arc/tunref_cycle.nim c # Unclassified / reExeNotFound
-tests/arc/tvalgrind.nim c # Unclassified / reExeNotFound
-tests/arc/tweavecopy.nim c # Unclassified / reExeNotFound
-tests/arc/tweave.nim c # Unclassified / reExeNotFound
 tests/assert/t21195.nim c --verbosity:0 --os:standalone --mm:arc --threads:off -d:outOfMem # Unclassified / reExeNotFound
 tests/assert/t21195.nim c --verbosity:0 --os:standalone --mm:arc --threads:off -d:sizeOverflow # Unclassified / reExeNotFound
 tests/assert/t21195.nim c --verbosity:0 --os:standalone --mm:none # Unclassified / reExeNotFound
 tests/assert/tassert_c.nim c -d:nimPreviewSlimSystem --stackTrace:on --excessiveStackTrace:off # Unclassified / reOutputsDiffer
-tests/async/t23212.nim c  --mm:yrc # Unclassified / reExeNotFound
-tests/async/t23615.nim c  --mm:yrc # Unclassified / reExeNotFound
 tests/async/t6846.nim c  --mm:yrc # Compiler/error / reExitcodesDiffer
 tests/async/tasyncclosestall.nim c  --mm:yrc # Compiler/error / reExitcodesDiffer
-tests/async/tasync_gcsafe.nim c  --mm:yrc # Unclassified / reExeNotFound
 tests/async/tasyncssl.nim c  --mm:yrc # Unclassified / reExitcodesDiffer
 tests/async/tasync_traceback2.nim c  --mm:yrc # Unclassified / reExitcodesDiffer
 tests/async/tasync_traceback.nim c  --mm:yrc # Unclassified / reExitcodesDiffer
 tests/async/tioselectors.nim c  --mm:yrc # Compiler/error / reNimcCrash
-tests/avr/thello.nim c # Compiler/internal / reNimcCrash
+tests/avr/thello.nim c # Compiler/error / reNimcCrash
 tests/avr/tspawncodegencross.nim c # Assertion / reExitcodesDiffer
 tests/casestmt/t7699.nim c # Unclassified / reMsgsDiffer | reExitcodesDiffer
 tests/ccgbugs2/t25294.nim c --mm:orc # Runtime Crash / reExitcodesDiffer
@@ -98,7 +40,6 @@ tests/ccgbugs2/t25800.nim c # Runtime Crash / reNimcCrash
 tests/ccgbugs2/t26220.nim c -d:checkAbi # Struct ABI/size / reNimcCrash
 tests/ccgbugs2/tcodegen.nim c # Pragmas/{.emit.} / reNimcCrash
 tests/ccgbugs2/tinefficient_const_table.nim c # Unclassified / reCodeNotFound
-tests/ccgbugs/t15428.nim c # Unclassified / reExeNotFound
 tests/ccgbugs/t16027.nim c # Unclassified / reCodeNotFound
 tests/ccgbugs/t19445.nim c --nimcache:tests/ccgbugs/nimcache19445 --cincludes:nimcache19445 --header:m19445 # Pragmas/{.header.} / reNimcCrash
 tests/ccgbugs/t19585.nim c # Pragmas/{.emit.} / reNimcCrash
@@ -125,14 +66,11 @@ tests/ccgbugs/t26711.nim c --mm:orc # Unclassified / reCodeNotFound
 tests/ccgbugs/t26711.nim c --mm:refc # Unclassified / reCodeNotFound
 tests/ccgbugs/t3540.nim c # Unclassified / reOutputsDiffer
 tests/ccgbugs/t4165.nim c # Pragmas/{.emit.} / reNimcCrash
-tests/ccgbugs/t5296.nim c # Unclassified / reExeNotFound
 tests/ccgbugs/t5972.nim c # Runtime Crash / reExitcodesDiffer
-tests/ccgbugs/t6279.nim c # Unclassified / reExeNotFound
 tests/ccgbugs/t9680.nim c # Compiler/internal / reNimcCrash
 tests/ccgbugs/t9884.nim c # Pragmas/{.emit.} / reNimcCrash
 tests/ccgbugs/taddrconvs.nim c --mm:orc # Pragmas/{.emit.} / reNimcCrash
 tests/ccgbugs/taddrconvs.nim c --mm:refc # Pragmas/{.emit.} / reNimcCrash
-tests/ccgbugs/targ_lefttoright.nim c # Unclassified / reExeNotFound
 tests/ccgbugs/tassign_nil_strings.nim c --mm:refc # Unclassified / reCodeNotFound
 tests/ccgbugs/tcgbug.nim c --mm:orc # Pragmas/{.emit.} / reNimcCrash
 tests/ccgbugs/tcgbug.nim c --mm:refc # Pragmas/{.emit.} / reNimcCrash
@@ -149,14 +87,11 @@ tests/ccgbugs/tobjconstr_closure_literal.nim c --mm:orc # Unclassified / reCodeN
 tests/ccgbugs/tobjconstr_closure_literal.nim c --mm:refc # Unclassified / reCodeNotFound
 tests/ccgbugs/tprogmem.nim c # Unclassified / reCodeNotFound
 tests/ccgbugs/tunsafeaddr.nim c # Pragmas/{.emit.} / reNimcCrash
-tests/ccgbugs/twrong_method.nim c # Unclassified / reExeNotFound
-tests/ccgbugs/twrongrefcounting.nim c # Unclassified / reExeNotFound
 tests/closure/tboehmdeepcopy.nim c # Compiler/error / reNimcCrash
 tests/closure/ttimeinfo.nim c # Compiler/internal / reNimcCrash
 tests/codegen/titaniummangle.nim c --debugger:native --mangle:cpp # Unclassified / reCodeNotFound
 tests/codegen/titaniummangle.nim c --debugger:native # Unclassified / reCodeNotFound
 tests/codegen/titaniummangle_nim.nim c --debugger:native --mangle:nim # Unclassified / reCodeNotFound
-tests/collections/ttablesthreads.nim c # Unclassified / reExeNotFound
 tests/compiler/tasm2.nim c # Compiler/internal / reNimcCrash
 tests/compiler/tasm.nim c # Compiler/internal / reNimcCrash
 tests/compiler/tasmvolatile.nim c # Compiler/internal / reNimcCrash
@@ -181,55 +116,20 @@ tests/cpp/t10148.nim c # Compiler/error / reNimcCrash
 tests/cpp/t22679.nim c # Pragmas/{.emit.} / reNimcCrash
 tests/cpp/t22680.nim c # Pragmas/{.emit.} / reNimcCrash
 tests/cpp/t23962.nim c # Linker / reNimcCrash
-tests/cpp/tcpp_default_ctor_assignment.nim c # Unclassified / reExeNotFound
+tests/cpp/tcpp_default_ctor_assignment.nim c # Unclassified / reExitcodesDiffer
 tests/cpp/texportc.nim c # Assertion / reExitcodesDiffer
 tests/cpp/tinitializers.nim c # Pragmas/{.emit.} / reNimcCrash
 tests/c/temit.nim c # Pragmas/{.emit.} / reNimcCrash
 tests/c/timportedsize.nim c # Pragmas/{.emit.} / reNimcCrash
-tests/destructor/t12037.nim c # Unclassified / reExeNotFound
-tests/destructor/t17198.nim c # Unclassified / reExeNotFound
 tests/destructor/t23837.nim c --cursorinference:off # Pragmas/{.emit.} / reNimcCrash
 tests/destructor/t23837.nim c --cursorinference:on # Pragmas/{.emit.} / reNimcCrash
-tests/destructor/t25341.nim c # Unclassified / reExeNotFound
-tests/destructor/tarc2.nim c # Unclassified / reExeNotFound
-tests/destructor/tarc3.nim c # Unclassified / reExeNotFound
-tests/destructor/tarc.nim c # Unclassified / reExeNotFound
-tests/destructor/tarctypesections.nim c # Unclassified / reExeNotFound
-tests/destructor/tarray_indexing.nim c # Unclassified / reExeNotFound
-tests/destructor/tasync_prototype_cyclic.nim c # Unclassified / reExeNotFound
-tests/destructor/tasync_prototype.nim c # Unclassified / reExeNotFound
-tests/destructor/tbintree2.nim c # Memory/count / reExeNotFound
-tests/destructor/tcaseobj_transitions.nim c # Unclassified / reExeNotFound
-tests/destructor/tcomplexobjconstr.nim c # Unclassified / reExeNotFound
-tests/destructor/tcycle1.nim c # Unclassified / reExeNotFound
-tests/destructor/tcycle2.nim c # Unclassified / reExeNotFound
-tests/destructor/tcycle3.nim c # Runtime Crash / reExeNotFound
-tests/destructor/tdangingref_simple.nim c # Unclassified / reExeNotFound
-tests/destructor/texceptions.nim c # Unclassified / reExeNotFound
-tests/destructor/tfinalizer.nim c # Unclassified / reExeNotFound
-tests/destructor/tgcdestructors.nim c # Memory/count / reExeNotFound
-tests/destructor/tgcleak4.nim c # Unclassified / reExeNotFound
-tests/destructor/tglobaldestructor.nim c # Unclassified / reExeNotFound
-tests/destructor/tgotoexceptions2.nim c # Unclassified / reExeNotFound
-tests/destructor/tgotoexceptions3.nim c # Compiler/error / reExeNotFound
-tests/destructor/tgotoexceptions4.nim c # Unclassified / reExeNotFound
-tests/destructor/tgotoexceptions5.nim c # Unclassified / reExeNotFound
-tests/destructor/tgotoexceptions6.nim c # Compiler/error / reExeNotFound
-tests/destructor/tgotoexceptions7.nim c # Assertion / reExeNotFound
-tests/destructor/tgotoexceptions8.nim c # Unclassified / reExeNotFound
-tests/destructor/tgotoexceptions.nim c # Compiler/error / reExeNotFound
-tests/destructor/tgotoexc_leak.nim c # Unclassified / reExeNotFound
-tests/destructor/tnewruntime_misc.nim c # Memory/count / reExeNotFound
-tests/destructor/tnewruntime_strutils.nim c # Unclassified / reExeNotFound
+tests/destructor/tcycle3.nim c # Runtime Crash / reExitcodesDiffer
+tests/destructor/tgcdestructors.nim c # Memory/count / reOutputsDiffer
+tests/destructor/tgotoexceptions5.nim c # Unclassified / reExitcodesDiffer
+tests/destructor/tgotoexc_leak.nim c # Unclassified / reOutputsDiffer
 tests/destructor/topttree.nim c # Unclassified / reExitcodesDiffer
-tests/destructor/towned_binary_tree.nim c # Memory/count / reExeNotFound
-tests/destructor/tselect.nim c # Unclassified / reExeNotFound
-tests/destructor/tsetjmp_raise.nim c # Unclassified / reExeNotFound
-tests/destructor/tsimpleclosure.nim c # Memory/count / reExeNotFound
-tests/destructor/tv2_cast.nim c # Unclassified / reExeNotFound
-tests/destructor/tv2_raise.nim c # Memory/count / reExeNotFound
-tests/destructor/twidgets.nim c # Memory/count / reExeNotFound
-tests/destructor/twidgets_unown.nim c # Memory/count / reExeNotFound
+tests/destructor/tsimpleclosure.nim c # Memory/count / reOutputsDiffer
+tests/destructor/tv2_raise.nim c # Unclassified / reExitcodesDiffer
 tests/dll/client.nim c  -d:nimDebugDlOpen -d:release --gc:boehm --threads:on # Compiler/error / reNimcCrash
 tests/dll/client.nim c  -d:nimDebugDlOpen -d:release --mm:refc --threads:on # Unclassified / reExitcodesDiffer
 tests/dll/client.nim c  -d:nimDebugDlOpen -d:release --threads:on # Unclassified / reExitcodesDiffer
@@ -318,8 +218,6 @@ tests/dll/visibility.nim c  -d:nimDebugDlOpen --mm:refc --threads:off # Unclassi
 tests/dll/visibility.nim c  -d:nimDebugDlOpen --threads:off # Unclassified / reOutputsDiffer
 tests/effects/tdiagnostic_messages.nim c # Compiler/error / reMsgsDiffer
 tests/effects/tstrict_funcs_imports.nim c # Compiler/error / reNimcCrash
-tests/effects/tstrict_funcs.nim c # Unclassified / reExeNotFound
-tests/enum/tenum_no_rtti.nim c # Unclassified / reExeNotFound
 tests/errmsgs/t14444.nim c --hints:off # Compiler/error / reOutputsDiffer
 tests/errmsgs/t23536.nim c --stackTrace:on --excessiveStackTrace:off # Assertion / reExitcodesDiffer
 tests/errmsgs/t24974.nim c # Assertion / reOutputsDiffer
@@ -332,24 +230,17 @@ tests/exception/t18620.nim c --gc:arc # Assertion / reExitcodesDiffer
 tests/exception/t18620.nim c --gc:refc # Assertion / reExitcodesDiffer
 tests/exception/t21261.nim c # Compiler/error / reOutputsDiffer
 tests/exception/t22469.nim c # Compiler/error / reOutputsDiffer
-tests/exception/t26189.nim c # Compiler/error / reExeNotFound
-tests/exception/texception_inference.nim c # Unclassified / reExeNotFound
+tests/exception/t26189.nim c # Compiler/error / reOutputsDiffer
 tests/exception/tunhandledexc.nim c # Compiler/error / reOutputsDiffer
 tests/float/tfloat3.nim c # Pragmas/{.emit.} / reNimcCrash
-tests/float/tfloatrange.nim c # Unclassified / reExeNotFound
 tests/float/tfloats.nim c # Assertion / reExitcodesDiffer
 tests/gc/closureleak c  -d:release -d:useRealtimeGC --mm:refc # Unclassified / reOutputsDiffer
 tests/gc/gctest c  -d:release --gc:boehm # Compiler/error / reNimcCrash
 tests/gc/gctest c  --gc:boehm # Compiler/error / reNimcCrash
 tests/gc/tboehm_signal c  --gc:boehm # Compiler/error / reNimcCrash
 tests/gc/thavlak c  -d:release -d:useRealtimeGC --mm:refc # Runtime Crash / reExitcodesDiffer
-tests/gc/tregionleak c  -d:release -d:useRealtimeGC --mm:refc # Unclassified / reExeNotFound
-tests/gc/tregionleak c  --gc:orc -d:release # Unclassified / reExeNotFound
-tests/gc/tregionleak c  --gc:orc # Unclassified / reExeNotFound
-tests/gc/tregionleak c  --mm:refc # Unclassified / reExeNotFound
 tests/gc/tseqfinalizer c -d:release --mm:refc # Assertion / reExitcodesDiffer
 tests/gc/tseqfinalizer c --mm:refc # Assertion / reExitcodesDiffer
-tests/generics/tarc_misc.nim c # Unclassified / reExeNotFound
 tests/generics/tforwardgeneric.nim c # Unclassified / reCodeNotFound
 tests/generics/tgenerics_issues.nim c # Runtime Crash / reExitcodesDiffer
 tests/generics/tparser_generator.nim c # Unclassified / reExitcodesDiffer
@@ -455,12 +346,10 @@ tests/ic/tunusedresultcapture_temp.nim c # Compiler/error / reNimcCrash
 tests/ic/tvolatileglobal_temp.nim c # Compiler/error / reNimcCrash
 tests/iter/t25287.nim c --mm:orc # Unclassified / reCodeNotFound
 tests/iter/t25287.nim c --mm:refc # Unclassified / reCodeNotFound
-tests/iter/tclosureiter_objupconv_methodawait.nim c # Unclassified / reExeNotFound
 tests/iter/tshallowcopy_closures.nim c --mm:refc # Unclassified / reCodeNotFound
 tests/js/tcastfloatbits.nim c  -d:release --jsbigint64:off # Assertion / reExitcodesDiffer
 tests/js/tcastfloatbits.nim c  -d:release --jsbigint64:on # Assertion / reExitcodesDiffer
 tests/let/timportc.nim c # Pragmas/{.emit.} / reNimcCrash
-tests/macros/t15751.nim c # Unclassified / reExeNotFound
 tests/macros/t18203.nim c --hint:SuccessX:off --hint:Link:off --hint:Conf:off --hint:CC:off --hint:XDeclaredButNotUsed:on # Unclassified / reMsgsDiffer
 tests/macros/tmemit.nim c # Pragmas/{.emit.} / reNimcCrash
 tests/manyloc/keineschweine/keineschweine.nim c # Compiler/error / reNimcCrash
@@ -489,12 +378,10 @@ tests/misc/tsizeof.nim c # Pragmas/{.emit.} / reNimcCrash
 tests/misc/tstrace.nim c # Runtime Crash / reOutputsDiffer
 tests/misc/ttlsemulation.nim c -d:nimTtlsemulationCase1 --threads --tlsEmulation:on # Assertion / reExitcodesDiffer
 tests/modules/tmodule_name_clashes.nim c --mm:refc # Unclassified / reCodeNotFound
-tests/msgs/texpandmacro.nim c # Unclassified / reExeNotFound
-tests/newconfig/tfoo.nim c # Unclassified / reExeNotFound
+tests/newconfig/tfoo.nim c # Compiler/internal / reNimcCrash
 tests/nimdoc/t15916.nim c # Compiler/error / reNimcCrash
 tests/nimdoc/t17615.nim c # Unclassified / reMsgsDiffer
 tests/nimdoc/trunnableexamples.nim c # Compiler/error / reNimcCrash
-tests/options/tnimbasepattern.nim c # Unclassified / reExeNotFound
 tests/osproc/treadlines.nim c # Compiler/error / reOutputsDiffer
 tests/overflow/toverflow.nim c --overflowChecks:off # Assertion / reExitcodesDiffer
 tests/overflow/toverflow_reorder.nim c # Assertion / reExitcodesDiffer
@@ -503,10 +390,7 @@ tests/parallel/tmissing_deepcopy.nim c --mm:refc # Unclassified / reCodeNotFound
 tests/pragmas/tbitsize.nim c # Assertion / reExitcodesDiffer
 tests/pragmas/tnoreturn.nim c --mm:refc # Unclassified / reCodeNotFound
 tests/pragmas/tpush.nim c # Compiler/error / reExitcodesDiffer
-tests/realtimeGC/tmain.nim c # Unclassified / reExitcodesDiffer
-tests/stdlib/t15663.nim c # Unclassified / reExeNotFound
-tests/stdlib/t26874.nim c # Unclassified / reExeNotFound
-tests/stdlib/tasynchttpserver.nim c # Unclassified / reExeNotFound
+tests/stdlib/t26874.nim c # Compiler/error / reExitcodesDiffer
 tests/stdlib/tasyncnet_ssl.nim c -d:ssl # Unclassified / reExitcodesDiffer
 tests/stdlib/tencodings.nim c --mm:orc # Compiler/error / reExitcodesDiffer
 tests/stdlib/tencodings.nim c --mm:orc --strings:sso # Compiler/internal / reNimcCrash
@@ -515,8 +399,7 @@ tests/stdlib/tfdleak_multiple.nim c # Compiler/error / reExitcodesDiffer
 tests/stdlib/tfdleak.nim c # Compiler/error / reNimcCrash
 tests/stdlib/tfdleak.nim c -d:nimInheritHandles # Compiler/error / reNimcCrash
 tests/stdlib/tfdleak.nim c --mm:refc # Compiler/error / reNimcCrash
-tests/stdlib/thttpclient.nim c # Unclassified / reExeNotFound
-tests/stdlib/thttpclient_standalone.nim c # Unclassified / reExeNotFound
+tests/stdlib/thttpclient.nim c # Unclassified / reExitcodesDiffer
 tests/stdlib/tjsonexternproc.nim c # Unclassified / reOutputsDiffer
 tests/stdlib/tjsonmacro.nim c --mm:orc # Unclassified / reOutputsDiffer
 tests/stdlib/tjsonmacro.nim c --mm:refc # Unclassified / reOutputsDiffer
@@ -529,7 +412,7 @@ tests/stdlib/tmisc_issues.nim c --mm:refc # Assertion / reExitcodesDiffer
 tests/stdlib/tmitems.nim c --mm:orc # Unclassified / reOutputsDiffer
 tests/stdlib/tmitems.nim c --mm:refc # Unclassified / reOutputsDiffer
 tests/stdlib/tnetconnect.nim c -d:ssl # Compiler/error / reExitcodesDiffer
-tests/stdlib/tnetdial.nim c # Unclassified / reExeNotFound
+tests/stdlib/tnetdial.nim c # Unclassified / reOutputsDiffer
 tests/stdlib/tnet_ll.nim c --mm:orc # Unclassified / reOutputsDiffer
 tests/stdlib/tnet_ll.nim c --mm:refc # Unclassified / reOutputsDiffer
 tests/stdlib/tnetretry.nim c --mm:orc # Compiler/error / reNimcCrash
@@ -594,7 +477,6 @@ tests/stdlib/twchartoutf8.nim c --mm:orc # Unclassified / reOutputsDiffer
 tests/stdlib/twchartoutf8.nim c --mm:refc # Unclassified / reOutputsDiffer
 tests/sumtypes/taccess_defect.nim c --mm:orc # Compiler/error / reOutputsDiffer
 tests/sumtypes/taccess_defect.nim c --mm:refc # Compiler/error / reOutputsDiffer
-tests/system/t10307.nim c # Unclassified / reExeNotFound
 tests/system/t26331.nim c --mm:arc -d:useMalloc -d:noSignalHandler -d:case1 # Pragmas/{.emit.} / reNimcCrash
 tests/system/t26331.nim c --mm:orc -d:useMalloc -d:noSignalHandler -d:case1 # Pragmas/{.emit.} / reNimcCrash
 tests/system/t26331.nim c --mm:orc -d:useMalloc -d:noSignalHandler -d:case2 # Pragmas/{.emit.} / reNimcCrash
@@ -603,10 +485,9 @@ tests/system/tdeepcopy_nocopy_field.nim c --mm:orc --deepcopy:on # Unclassified 
 tests/system/tdeepcopy_nocopy_field.nim c --mm:refc # Unclassified / reMsgsDiffer | reExitcodesDiffer
 tests/system/tdeepcopy_nocopy.nim c --mm:orc --deepcopy:on # Unclassified / reMsgsDiffer | reExitcodesDiffer
 tests/system/tdeepcopy_nocopy.nim c --mm:refc # Unclassified / reMsgsDiffer | reExitcodesDiffer
-tests/system/tgcregions.nim c # Unclassified / reExeNotFound
 tests/system/tgogc.nim c # LLVM IR / reNimcCrash
 tests/system/tnimsso.nim c --strings:sso --mm:orc # Compiler/internal / reNimcCrash
-tests/system/tnim_stacktrace_override.nim c # Compiler/error / reExeNotFound
+tests/system/tnim_stacktrace_override.nim c # Compiler/error / reOutputsDiffer
 tests/system/treadrawdatastable.nim c --mm:orc --strings:sso # Compiler/internal / reNimcCrash
 tests/system/tsigexitcode.nim c # Linker / reNimcCrash
 tests/system/tsso_rawwrite.nim c --strings:sso --mm:orc # Compiler/internal / reNimcCrash
@@ -637,31 +518,23 @@ tests/threads/tthreadallocatorpool.nim c  --threads:on -d:release --mm:arc --thr
 tests/threads/tthreadallocatorpool.nim c  --threads:on -d:release --mm:orc --threads:on # Assertion / reExitcodesDiffer
 tests/tools/tctags2.nim c # Compiler/error / reNimcCrash
 tests/tools/tctags.nim c # Compiler/error / reNimcCrash
-tests/tools/tnimgrep.nim c # Unclassified / reExitcodesDiffer
+tests/tools/tnimgrep.nim c # Compiler/error / reExitcodesDiffer
 tests/types/tforwardcycletimeout.nim c # Unclassified / reTimeout
-tests/valgrind/tbasic_valgrind.nim c # Unclassified / reExeNotFound
 tests/valgrind/tleak_arc.nim c # Unclassified / reExitcodesDiffer
-tests/views/tconst_views.nim c # Unclassified / reExeNotFound
-tests/views/tsplit_into_openarray.nim c # Unclassified / reExeNotFound
-tests/views/tsplit_into_seq.nim c # Unclassified / reExeNotFound
 tests/vm/tbroadcastarray.nim c --mm:orc # LLVM IR / reNimcCrash
 tests/vm/tbroadcastarray.nim c --mm:refc # LLVM IR / reNimcCrash
-tests/vm/tcompilesetting.nim c # Unclassified / reExeNotFound
-tests/vm/tfile_rw.nim c # Compiler/error / reNimcCrash
+tests/vm/tcompilesetting.nim c # Assertion / reNimcCrash
 tests/vm/tgorge.nim c # Assertion / reExitcodesDiffer
 tests/vm/tslurp.nim c # Compiler/error / reNimcCrash
 tests/vm/tvmmisc.nim c # Assertion / reNimcCrash
-tests/vm/tvmopsDanger.nim c # Unclassified / reExeNotFound
 tests/vm/tvmops.nim c # Assertion / reNimcCrash
-tests/yrc/tyrc_cas_race.nim c # Unclassified / reExeNotFound
-tests/yrc/tyrc_fuzz_graph.nim c # Unclassified / reExeNotFound
-tests/yrc/tyrc_generational.nim c # Unclassified / reExeNotFound
-tests/yrc/tyrc_leak.nim c # Unclassified / reExeNotFound
-tests/yrc/tyrc_lost_registration.nim c # Unclassified / reExeNotFound
-tests/yrc/tyrc_micro.nim c # Unclassified / reExeNotFound
-tests/yrc/tyrc_parallel_loop.nim c # Unclassified / reExeNotFound
-tests/yrc/tyrc_partial.nim c # Unclassified / reExeNotFound
-tests/yrc/tyrc_rings.nim c # Unclassified / reExeNotFound
-tests/yrc/tyrc_satb.nim c # Unclassified / reExeNotFound
-tests/yrc/tyrc_shared_cycle.nim c # Unclassified / reExeNotFound
-tests/yrc/tyrc_threads.nim c # Unclassified / reExeNotFound
+tests/yrc/tyrc_cas_race.nim c # Unclassified / reExitcodesDiffer
+tests/yrc/tyrc_generational.nim c # Unclassified / reExitcodesDiffer
+tests/yrc/tyrc_leak.nim c # Runtime Crash / reExitcodesDiffer
+tests/yrc/tyrc_lost_registration.nim c # Unclassified / reExitcodesDiffer
+tests/yrc/tyrc_parallel_loop.nim c # Runtime Crash / reExitcodesDiffer
+tests/yrc/tyrc_partial.nim c # Assertion / reExitcodesDiffer
+tests/yrc/tyrc_rings.nim c # Runtime Crash / reExitcodesDiffer
+tests/yrc/tyrc_satb.nim c # Unclassified / reExitcodesDiffer
+tests/yrc/tyrc_shared_cycle.nim c # Runtime Crash / reExitcodesDiffer
+tests/yrc/tyrc_threads.nim c # Unclassified / reExitcodesDiffer
