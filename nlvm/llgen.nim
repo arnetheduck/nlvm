@@ -11,6 +11,7 @@ import
     transf, trees, types, wordrecg,
   ],
   llvm/llvm,
+  llpassman,
   lllink,
   llplatform,
   ../lib/nim/dist/checksums/src/checksums/md5
@@ -199,11 +200,6 @@ type
   TAssignmentFlags = set[TAssignmentFlag]
 
   FieldPath = tuple[n: PNode, structTy: llvm.TypeRef, index: int, fieldTy: llvm.TypeRef]
-
-  LtoKind = enum
-    None
-    # TODO Thin
-    Full
 
   FieldMapper = object
     ## Helper for mapping object field entries to LLVM struct elements
@@ -5051,7 +5047,10 @@ proc addNimFunction(g: LLGen, sym: PSym): llvm.ValueRef =
   # has lots of links on this topic.
   f.addFuncAttribute(g.attrFPAll)
 
-  if optOptimizeSize in sym.options:
+  # LLVM 23 dropped `Os`/`Oz` from the PassBuilder pipeline strings;
+  # size optimization is now `default<O2>` + this per-function attribute.
+  # Honor both the per-symbol option and the global `--opt:size`.
+  if optOptimizeSize in sym.options or optOptimizeSize in g.config.options:
     f.addFuncAttribute(g.attrOptsize)
 
   if sym.name.s in [
@@ -11917,41 +11916,12 @@ proc loadBase(g: LLGen) =
       g.config.internalError("module link failed")
 
 proc runOptimizers(g: LLGen) =
-  let
-    options = llvm.createPassBuilderOptions()
-    kind =
-      case g.lto
-      of LtoKind.None:
-        "default"
-      # of LtoKind.Thin: "thinlto-pre-link"
-      of LtoKind.Full:
-        "lto-pre-link"
-    level =
-      if optOptimizeSize in g.config.options:
-        "<O2>"
-      elif optOptimizeSpeed in g.config.options:
-        "<O3>"
-      else:
-        "<O0>"
-
-  # WebAssembly funclet EH: the WasmEHPrepare and WinEHPrepare passes are not
-  # added to the default pipeline; run them explicitly before optimization so
-  # the catchpad/cleanuppad structure is prepared for the wasm backend.
+  # New pass manager (PassBuilder): see llpassman.nim. With LTO the
+  # module runs `lto-pre-link` and is written with a summary, so the
+  # linker can optimize it together with the `-flto=full` C objects.
   if g.isWasmEH():
-    let prepError = runPasses(g.m, "wasm-eh-prepare", g.tm, options)
-    if prepError != nil:
-      let err = getErrorMessage(prepError)
-      g.config.internalError($err)
-      disposeErrorMessage(err)
-
-  let error = runPasses(g.m, kind & level, g.tm, options)
-
-  if error != nil:
-    let err = getErrorMessage(error)
-    g.config.internalError($err)
-    disposeErrorMessage(err)
-
-  disposePassBuilderOptions(options)
+    runWasmEHPrepare(g.config, g.m, g.tm)
+  runPassPipeline(g.config, g.m, g.tm, g.lto)
 
 proc checkBpfRuntimeImports(g: LLGen) =
   if not g.config.isBpfTarget():
@@ -12005,9 +11975,14 @@ proc writeOutput(g: LLGen, project: string) =
     else:
       g.config.completeCFilePath(AbsoluteFile(project & ".o")).string
 
-  if g.lto != LtoKind.None:
-    # TODO thin lto mode which "probably" requires a separate optimiser pass
-    if g.m.writeBitcodeToFile(ofile) != 0:
+  if g.lto != ltoNone:
+    # Full LTO: emit bitcode, not an object. The builtin linkers
+    # (see lllink) compile C sources with -flto=full as well and
+    # link with --lto=full --lto-O<n>, so the Nim and C code are
+    # optimized together in the post-link pipeline. The writer must
+    # emit a module summary (nimWriteLTBitcodeToFile); plain
+    # writeBitcodeToFile output is rejected by ld.lld --lto=full.
+    if llvm.nimWriteLTBitcodeToFile(g.m, ofile) != 0:
       g.config.internalError("Could not write output to " & ofile)
       return
   else:
@@ -12025,7 +12000,7 @@ proc writeOutput(g: LLGen, project: string) =
 
   g.config.addExternalFileToLink(ofile.AbsoluteFile)
 
-  lllink(g.config, g.tm.triple)
+  lllink(g.config, g.tm.triple, g.lto)
 
 proc genForwardedProcs(g: LLGen) =
   # Forward declared proc:s lack bodies when first encountered, so they're given
@@ -12049,6 +12024,9 @@ proc genForwardedProcs(g: LLGen) =
   g.forwardedProcs = todo
 
 proc runModule(g: LLGen, m: llvm.ModuleRef, fcns: openArray[string]) =
+  # JIT (nimscript) modules previously went to ORC unoptimized. Run the
+  # same new-pass-manager pipeline as the AOT path first.
+  runPassPipeline(g.config, m, g.tm, ltoNone)
   let mainJD = orcLLJITGetMainJITDylib(g.orc)
 
   var tsCtx = orcCreateNewThreadSafeContext()
@@ -12317,17 +12295,24 @@ proc myOpen(graph: ModuleGraph, s: PSym, idgen: IdGenerator): PPassContext =
   # with all the code in it, like the JS generator does.
 
   if graph.backend == nil:
+    # LTO needs the builtin linkers, which drive `ld.lld`/`wasm-ld`
+    # directly. `lld-link` (ccVcc/ccClangCl) has no LTCG support in
+    # this LLVM, and an external linker cannot be told to run the
+    # post-link pipeline, so LTO is disabled for both.
+    let ltoCapable =
+      graph.config.useBuiltinLinker() and graph.config.cCompiler notin {
+        ccVcc, ccClangCl
+      }
     var lto =
-      if graph.config.useBuiltinLinker() and
-          {optOptimizeSize, optOptimizeSpeed} * graph.config.options != {} and
+      if ltoCapable and {optOptimizeSize, optOptimizeSpeed} * graph.config.options != {} and
           not graph.config.isWasmEH():
-        # TODO investigate thin LTO mode which is probably faster
-        LtoKind.Full
+        ltoFull
       else:
         # Wasm EH: LTO inlines raising calls into try bodies and drops the
         # try_table that would catch the throw, so release builds trap in
-        # _Unwind_RaiseException. Wasm targets never use LTO.
-        LtoKind.None
+        # _Unwind_RaiseException (llvm/llvm-project#256959). Wasm
+        # targets never use LTO.
+        ltoNone
 
     # Initialize LLVM
     initializeAllAsmPrinters()
@@ -12354,10 +12339,32 @@ proc myOpen(graph: ModuleGraph, s: PSym, idgen: IdGenerator): PPassContext =
           if part.len == 0:
             continue
 
-          if part.startsWith("-flto"):
-            lto = LtoKind.Full
+          if part == "-flto" or part.startsWith("-flto=full") or
+              part.startsWith("-flto=thin"):
+            # Wasm EH must never use LTO: the post-link pipeline drops
+            # the try_table that would catch the throw, so exceptions
+            # escape to the top level (llvm/llvm-project#256959,
+            # reproduced with --passc:-flto on wasm32). This applies
+            # to explicit -flto too, not just the --opt auto-enable.
+            if graph.config.isWasmEH():
+              graph.config.message(
+                s.info,
+                hintUser,
+                "LTO is disabled for WebAssembly exception handling " &
+                  "(llvm/llvm-project#256959); ignoring " & part,
+              )
+            elif ltoCapable:
+              if part.startsWith("-flto=thin"):
+                # ThinLTO is blocked by the LLVM-C API (see llpassman);
+                # fall back to full LTO rather than emit bitcode that
+                # the linker would reject.
+                graph.config.message(
+                  s.info, hintUser,
+                  "ThinLTO (-flto=thin) is not supported yet; using full LTO",
+                )
+              lto = ltoFull
           elif part.startsWith("-fno-lto"):
-            lto = LtoKind.None
+            lto = ltoNone
 
           if part.startsWith("-march="):
             llvmArgs.add("-mcpu=" & part[7 ..^ 1])
@@ -12382,7 +12389,7 @@ proc myOpen(graph: ModuleGraph, s: PSym, idgen: IdGenerator): PPassContext =
 
     if graph.config.isBpfTarget():
       # Kernel loaders consume ELF objects rather than LLVM LTO bitcode.
-      lto = LtoKind.None
+      lto = ltoNone
 
     # If `--nlvm.target` is set, use that - otherwise, try to construct a triple
     # from cpu/os options.
@@ -12420,11 +12427,8 @@ proc myOpen(graph: ModuleGraph, s: PSym, idgen: IdGenerator): PPassContext =
     # https://stackoverflow.com/q/43367427
     let
       reloc = if graph.config.isBpfTarget(): llvm.RelocDefault else: llvm.RelocPIC
-      cgl =
-        if optOptimizeSpeed in graph.config.options:
-          llvm.CodeGenLevelAggressive
-        else:
-          llvm.CodeGenLevelDefault
+      # Keep code generation in step with the IR pipeline (llpassman).
+      cgl = codeGenOptLevel(optLevelFromConfig(graph.config))
       tm = nimCreateTargetMachine(tr, target, cgl, reloc, llvm.CodeModelDefault)
       g = newLLGen(graph, idgen, target, tm, lto)
 
