@@ -224,6 +224,15 @@ template ptrBits(g: LLGen): untyped =
 # Helpers
 proc llPassAsPtr(g: LLGen, s: PSym, retType: PType): bool
 proc llType(g: LLGen, typ: PType, deep = true): llvm.TypeRef
+proc llStorageType(g: LLGen, typ: PType): llvm.TypeRef
+proc buildTruncOrExt(
+  g: LLGen, v: llvm.ValueRef, nt: llvm.TypeRef, unsigned: bool
+): llvm.ValueRef
+
+proc preCast(
+  g: LLGen, unsigned: bool, ax: llvm.ValueRef, t: PType, lt: llvm.TypeRef = nil
+): llvm.ValueRef
+
 proc llStructType(g: LLGen, typ: PType, deep: bool): llvm.TypeRef
 proc llGenericSeqType(g: LLGen): llvm.TypeRef
 proc llOpenArrayType(g: LLGen): llvm.TypeRef
@@ -394,6 +403,20 @@ template withFunc(g: LLGen, llf: LLFunc, body: untyped) =
     if optCDebug in g.config.globalOptions:
       g.b.setCurrentDebugLocation2(db)
 
+template withNoDebugLoc(g: LLGen, body: untyped) =
+  ## Emit `body` with no debug location attached. Used for zero-
+  ## initialization scaffolding (see `initLocalVar`): the stores are
+  ## emitted ahead of the assignment they prepare for (the sem pass
+  ## reorders declarations), so attributing them to the `let`/`var`
+  ## line makes breakpoints land on the zeroing, before the value
+  ## exists. Restores the previous location afterwards.
+  block:
+    let db = g.b.getCurrentDebugLocation2()
+    g.b.setCurrentDebugLocation2(nil)
+    body
+    if optCDebug in g.config.globalOptions:
+      g.b.setCurrentDebugLocation2(db)
+
 template withModule(g: LLGen, llm: LLModule, body: untyped) =
   block:
     let f = g.module
@@ -495,7 +518,7 @@ template withLoop(g: LLGen, size: llvm.ValueRef, name: string, body: untyped) =
     lbody = g.b.appendBasicBlockInContext(g.lc, g.nn(name & ".body"))
     ldone = g.b.appendBasicBlockInContext(g.lc, g.nn(name & ".done"))
 
-  discard g.b.buildStore(g.constNimInt(0), cnt)
+  discard g.buildStore(g.constNimInt(0), cnt)
 
   # jump to comparison
   discard g.b.buildBr(lcmp)
@@ -503,7 +526,7 @@ template withLoop(g: LLGen, size: llvm.ValueRef, name: string, body: untyped) =
   # check index
   g.b.positionBuilderAtEnd(lcmp)
   let
-    i {.inject.} = g.b.buildLoad2(cnt.getAllocatedType(), cnt)
+    i {.inject.} = g.buildLoad2(cnt.getAllocatedType(), cnt)
     cond = g.b.buildICmp(llvm.IntULT, i, size, g.nn(name & ".cond"))
 
   discard g.b.buildCondBr(cond, lbody, ldone)
@@ -515,7 +538,7 @@ template withLoop(g: LLGen, size: llvm.ValueRef, name: string, body: untyped) =
 
   # back to comparison
   let cn = g.b.buildAdd(i, g.constNimInt(1), g.nn(name & ".add"))
-  discard g.b.buildStore(cn, cnt)
+  discard g.buildStore(cn, cnt)
   discard g.b.buildBr(lcmp)
 
   # continue at the end
@@ -958,10 +981,50 @@ proc buildNimSeqDataGEP(
   )
 
 proc buildI1(g: LLGen, v: llvm.ValueRef): llvm.ValueRef =
-  g.b.buildICmp(llvm.IntNE, v, v.typeOfX().constNull(), g.nn("i1", v))
+  ## The single "any value -> i1" conversion: a nonzero test. i1 passes
+  ## through. Used for conditions and for narrowing bool storage (i8) to
+  ## a bool value, so every bool consumer sees one semantics (a stored
+  ## byte of 2 is true, not truncated to false).
+  if v.typeOfX() == g.int1Ty:
+    v
+  else:
+    g.b.buildICmp(llvm.IntNE, v, v.typeOfX().constNull(), g.nn("i1", v))
 
-proc buildI8(g: LLGen, v: llvm.ValueRef): llvm.ValueRef =
-  g.b.buildZExt(v, g.int8Ty, g.nn("bool.i8", v))
+proc isBoolType(typ: PType): bool =
+  ## Underlying type is bool, through any wrapper (distinct, alias,
+  ## var/lent/sink, range, ...). Callers that care whether the type is
+  ## a pointer (var/lent) must check `typ.kind` first.
+  typ != nil and typ.skipTypes(abstractVarRange + {tyLent}).kind == tyBool
+
+proc isBoolValueType(typ: PType): bool =
+  ## Bool passed/returned by value (i1), not a `var`/`lent` pointer to
+  ## a bool (which is a pointer return, handled by llPassAsPtr).
+  typ != nil and typ.kind notin {tyVar, tyLent} and isBoolType(typ)
+
+proc toBoolVal(g: LLGen, v: llvm.ValueRef, typ: PType): llvm.ValueRef =
+  ## Bool in any form (i1 value or i8 storage) -> i1 value. Non-bool
+  ## types pass through unchanged, so callers may apply this
+  ## unconditionally on a scalar of unknown kind. Gated on the PType,
+  ## never on the LLVM width alone (i8 is also uint8/int8/char).
+  if not isBoolType(typ):
+    v
+  else:
+    g.buildI1(v)
+
+proc toBoolStorage(g: LLGen, v: llvm.ValueRef, typ: PType): llvm.ValueRef =
+  ## Bool value -> i8 storage form. i8 passes through, i1 is widened;
+  ## other integer widths are truncated/extended unsigned. Non-bool
+  ## types pass through unchanged. Gated on the PType, as above.
+  if not isBoolType(typ):
+    v
+  elif v.typeOfX() == g.int8Ty:
+    v
+  elif v.typeOfX() == g.int1Ty:
+    g.b.buildZExt(v, g.int8Ty, g.nn("bool.i8", v))
+  elif v.typeOfX().getTypeKind() == llvm.IntegerTypeKind:
+    g.buildTruncOrExt(v, g.int8Ty, true)
+  else:
+    v
 
 proc isUnsigned(g: LLGen, typ: PType): bool =
   let typ = typ.skipTypes(abstractVarRange)
@@ -1024,6 +1087,11 @@ proc buildSetMask(
       of 8: 63
       else: 7
     ty = if size <= 8: ty else: g.int8Ty
+  # A bool element index is i1 - widen before masking (mask constants
+  # do not fit in one bit)
+  var ix = ix
+  if ix.typeOfX() == g.int1Ty:
+    ix = g.b.buildZExt(ix, g.int8Ty, g.nn("set.mask.zext", ix))
   var shift = g.b.buildAnd(
     ix, constInt(ix.typeOfX(), mask.culonglong, llvm.False), g.nn("set.mask", ix)
   )
@@ -1042,8 +1110,44 @@ proc buildSetGEPMask(
 ): tuple[gep, mask: llvm.ValueRef] =
   (gep: g.buildSetGEP(ty, vx, ix), mask: g.buildSetMask(g.int8Ty, ix, 1))
 
-proc buildLoad2(b: BuilderRef, ty: llvm.TypeRef, v: llvm.ValueRef): llvm.ValueRef =
-  b.buildLoad2(ty, v, nn("load", v))
+proc buildLoad2(
+    g: LLGen, ty: llvm.TypeRef, v: llvm.ValueRef, name = ""
+): llvm.ValueRef =
+  # Storage-form load: `ty` is the type of the memory being read (for a
+  # bool, i8). Prefer the PType overload, which derives `ty` from the
+  # type and keeps this decision in one place; use this overload only
+  # when the LLVM type is already known not to be bool storage
+  # (int/ptr/aggregate, `getAllocatedType()`, set element types, ...).
+  g.b.buildLoad2(ty, v, g.nn("load", v) & name)
+
+proc buildLoad2(g: LLGen, typ: PType, v: llvm.ValueRef, name = ""): llvm.ValueRef =
+  # Lazy load: read a location in its storage form (bool: i8) and do
+  # *not* narrow to i1 here. Narrowing happens only at value-use
+  # boundaries (branch, call, return, arithmetic), via toBoolVal /
+  # buildI1 / preCast, so a load-then-store of a bool emits no
+  # extension/truncation round-trip.
+  g.buildLoad2(g.llStorageType(typ), v, name)
+
+proc buildStore(g: LLGen, v: llvm.ValueRef, dst: llvm.ValueRef): llvm.ValueRef =
+  # Storage-form store: `v` must already be in the destination's
+  # storage form (an i8 bool is stored as-is). Prefer the PType
+  # overload, which performs the value->storage conversion; use this
+  # overload only when `v` is already in storage form (int/ptr/
+  # aggregate, values loaded with buildLoad2).
+  g.b.buildStore(v, dst)
+
+proc buildStore(
+    g: LLGen, typ: PType, v: llvm.ValueRef, dst: llvm.ValueRef
+): llvm.ValueRef =
+  # Store a value in a location of PType `typ`, converting value form
+  # to storage form only when they differ (bool: i1 -> i8; other
+  # integer widths via preCast). Values already in storage form
+  # (including i8 bools loaded with buildLoad2) pass through
+  # unchanged, so load-then-store stays conversion-free.
+  if typ == nil:
+    g.buildStore(v, dst)
+  else:
+    g.buildStore(g.preCast(g.isUnsigned(typ), v, typ, g.llStorageType(typ)), dst)
 
 proc buildLoadValue(
     g: LLGen, ty: llvm.TypeRef, v: llvm.ValueRef, name = ""
@@ -1051,11 +1155,18 @@ proc buildLoadValue(
   if ty.getTypeKind() == llvm.ArrayTypeKind:
     g.b.buildInboundsGEP2(ty, v, [g.gep0, g.gep0], g.nn("loaa", v) & name)
   else:
-    g.b.buildLoad2(ty, v, g.nn("load", v) & name)
+    g.buildLoad2(ty, v, name)
 
 proc buildLoadValue(g: LLGen, ty: llvm.TypeRef, v: LLValue, name = ""): LLValue =
   # The source remains the same, even though we're turning addess into value
   LLValue(v: g.buildLoadValue(ty, v.v, name), lode: v.lode, storage: v.storage)
+
+proc buildLoadValue(g: LLGen, typ: PType, v: llvm.ValueRef, name = ""): llvm.ValueRef =
+  # PType overload: load in storage form (bool: i8), lazy as buildLoad2.
+  g.buildLoadValue(g.llStorageType(typ), v, name)
+
+proc buildLoadValue(g: LLGen, typ: PType, v: LLValue, name = ""): LLValue =
+  LLValue(v: g.buildLoadValue(typ, v.v, name), lode: v.lode, storage: v.storage)
 
 proc maybeLoadValue[T: LLValue | llvm.ValueRef](
     g: LLGen, ty: llvm.TypeRef, v: T, load: bool, name = ""
@@ -1065,9 +1176,16 @@ proc maybeLoadValue[T: LLValue | llvm.ValueRef](
   else:
     v
 
+proc maybeLoadValue[T: LLValue | llvm.ValueRef](
+    g: LLGen, typ: PType, v: T, load: bool, name = ""
+): T =
+  # PType overload: load in storage form (bool: i8) when `load`.
+  g.maybeLoadValue(g.llStorageType(typ), v, load, name)
+
 proc buildNot(g: LLGen, v: llvm.ValueRef): llvm.ValueRef =
-  let cmp = g.b.buildICmp(llvm.IntEQ, v, v.typeOfX().constNull(), g.nn("not", v))
-  g.b.buildZExt(cmp, v.typeOfX(), g.nn("zext", cmp))
+  # `not` is a value operation: always produce i1, whatever form the
+  # operand arrived in (i1 value or i8 storage)
+  g.b.buildICmp(llvm.IntEQ, v, v.typeOfX().constNull(), g.nn("not", v))
 
 proc buildBitnot(g: LLGen, v: llvm.ValueRef): llvm.ValueRef =
   let rhs = constAllOnes(v.typeOfX())
@@ -1087,7 +1205,7 @@ proc buildStoreNull(g: LLGen, ty: llvm.TypeRef, tgt: llvm.ValueRef) =
   if g.isLargeType(ty):
     g.callMemset(tgt, g.constInt8(0), g.constStoreSize(ty))
   else:
-    discard g.b.buildStore(ty.constNull(), tgt)
+    discard g.buildStore(ty.constNull(), tgt)
 
 proc attachFuncletBundle(g: LLGen, v: llvm.ValueRef): llvm.ValueRef =
   # WebAssembly funclet EH: every non-intrinsic call inside a funclet region
@@ -1194,7 +1312,7 @@ proc loadNimSeqLen(g: LLGen, v: llvm.ValueRef): llvm.ValueRef =
   else:
     g.withNotNilOrNull(v, g.intTy):
       let gep = g.buildNimSeqLenGEP(v)
-      g.b.buildLoad2(g.intTy, gep)
+      g.buildLoad2(g.intTy, gep)
 
 proc getNimSeqDataPtr(
     g: LLGen, seqTy: llvm.TypeRef, v: llvm.ValueRef, idx: llvm.ValueRef = g.gep0
@@ -1307,7 +1425,9 @@ proc debugSize(g: LLGen, ty: llvm.TypeRef): uint32 =
   sizeOfXTypeInBits(dl, ty).uint32
 
 proc debugSize(g: LLGen, typ: PType): uint32 =
-  g.debugSize(g.llType(typ))
+  # Storage size: a bool occupies a byte in memory, even though its
+  # value type is i1 (see llStorageType)
+  g.debugSize(g.llStorageType(typ))
 
 proc debugOffset(g: LLGen, ty: llvm.TypeRef, element: int): uint32 =
   let dl = g.m.getModuleDataLayout()
@@ -1345,6 +1465,28 @@ proc debugGetFile(g: LLGen, idx: FileIndex): llvm.MetadataRef =
 
 proc debugStructType(g: LLGen, typ: PType): llvm.MetadataRef
 proc debugMagicType(g: LLGen, name: string): llvm.MetadataRef
+proc debugProcType(g: LLGen, typ: PType, closure: bool): seq[llvm.MetadataRef]
+
+proc debugEnumType(g: LLGen, typ: PType): llvm.MetadataRef =
+  let sig = hashType(typ, g.config)
+  if sig in g.dstructs:
+    return g.dstructs[sig]
+  let
+    name = g.llName(typ, sig)
+    (df, line) = g.debugGetLine(typ.sym)
+    unsigned = g.config.firstOrd(typ) >= 0
+  var enumerators: seq[MetadataRef]
+  for i in 0 ..< typ.n.len:
+    let n = typ.n[i].sym
+    enumerators.add(
+      g.d.dIBuilderCreateEnumerator(
+        if n.ast == nil: n.name.s else: n.ast.strVal, n.position.int64, unsigned
+      )
+    )
+  result = g.d.dIBuilderCreateEnumerationType(
+    df, name, df, line, g.debugSize(typ), 0, enumerators, nil
+  )
+  g.dstructs[sig] = result
 
 proc debugType(g: LLGen, typ: PType): llvm.MetadataRef =
   if g.d == nil:
@@ -1354,7 +1496,9 @@ proc debugType(g: LLGen, typ: PType): llvm.MetadataRef =
     g.dtypes[tyBool]
   of tyChar:
     g.dtypes[tyChar]
-  of tyNil, tyTyped, tyNone:
+  of tyNil:
+    g.dtypes[tyPointer]
+  of tyTyped, tyNone:
     g.dtypes[tyChar]
   # void*?
   of tyGenericBody, tyGenericInst, tyGenericInvocation, tyGenericParam, tyDistinct,
@@ -1362,16 +1506,18 @@ proc debugType(g: LLGen, typ: PType): llvm.MetadataRef =
       tyInferred, tyStatic, tyOwned:
     g.debugType(typ.last)
   of tyEnum:
-    g.d.dIBuilderCreateBasicType(
-      g.llName(typ, hashType(typ, g.config)), g.debugSize(typ), DW_ATE_unsigned
-    )
+    g.debugEnumType(typ)
   of tyArray:
     let et = g.debugType(typ.elemType)
     g.d.dIBuilderCreateArrayType(
       g.debugSize(typ),
       0,
       et,
-      [g.d.dIBuilderGetOrCreateSubrange(0, g.config.lengthOrd(typ).toInt.int64)],
+      [
+        g.d.dIBuilderGetOrCreateSubrange(
+          g.config.firstOrd(typ).toInt.int64, g.config.lengthOrd(typ).toInt.int64
+        )
+      ],
     )
   of tyUncheckedArray:
     let et = g.debugType(typ.elemType)
@@ -1419,10 +1565,10 @@ proc debugType(g: LLGen, typ: PType): llvm.MetadataRef =
               )
               elems = [
                 g.d.dIBuilderCreateMemberType(
-                  st, "len", df, line, payloadBits, 0, 0, 0, g.dtypes[tyInt]
+                  st, "len", df, line, g.ptrBits, 0, 0, 0, g.dtypes[tyInt]
                 ),
                 g.d.dIBuilderCreateMemberType(
-                  st, "p", df, line, payloadBits, 0, payloadBits, 0, payloadPtr
+                  st, "p", df, line, g.ptrBits, 0, g.ptrBits, 0, payloadPtr
                 ),
               ]
             g.d.nimDICompositeTypeSetTypeArray(st, g.d.dIBuilderGetOrCreateArray(elems))
@@ -1436,7 +1582,7 @@ proc debugType(g: LLGen, typ: PType): llvm.MetadataRef =
         if optSeqDestructors in g.config.globalOptions:
           @[
             g.d.dIBuilderCreateMemberType(
-              st, "cap", df, line, payloadBits, 0, 0, 0, g.dtypes[tyInt]
+              st, "cap", df, line, g.ptrBits, 0, 0, 0, g.dtypes[tyInt]
             )
           ]
         else:
@@ -1484,7 +1630,14 @@ proc debugType(g: LLGen, typ: PType): llvm.MetadataRef =
         ".closure",
       )
     else:
-      g.dtypes[tyPointer]
+      # A non-closure proc value is a pointer to a subroutine type
+      let df = g.debugGetFile(g.config.projectMainIdx)
+      g.d.dIBuilderCreatePointerType(
+        g.d.dIBuilderCreateSubroutineType(df, g.debugProcType(typ, false)),
+        g.ptrBits,
+        g.ptrBits,
+        "",
+      )
   of tyPointer:
     g.dtypes[tyPointer]
   of tyOpenArray, tyVarargs:
@@ -1654,7 +1807,7 @@ proc debugStructFields(
 
     block:
       let
-        element = g.addField(mapper, g.llType(tags.typ), tags)
+        element = g.addField(mapper, g.llStorageType(tags.typ), tags)
         name = debugFieldName(tags, typ)
 
         (df, line) = g.debugGetLine(tags)
@@ -1692,6 +1845,51 @@ proc debugStructFields(
 
       var storeFields: seq[MetadataRef]
 
+      # Describe each variant branch as its own struct, overlaid at
+      # offset 0 in the union-style store type
+      for bi in 1 ..< n.len:
+        let
+          branch = n[bi]
+          branchName = caseTypeName(ty, tags, bi)
+          branchTy = g.lc.getTypeByName2(branchName)
+        if branchTy == nil:
+          continue
+        let branchType = g.d.dIBuilderCreateStructType(
+          df,
+          branchName,
+          df,
+          line,
+          g.debugSize(branchTy),
+          0,
+          0,
+          nil,
+          [],
+          0,
+          nil,
+          branchName,
+        )
+        var branchFields: seq[MetadataRef]
+        var bmapper = FieldMapper(packed: tfPacked in typ.flags)
+        g.debugStructFields(
+          bmapper, branch.lastSon, branchType, branchFields, typ, branchTy
+        )
+        g.d.nimDICompositeTypeSetTypeArray(
+          branchType, g.d.dIBuilderGetOrCreateArray(branchFields)
+        )
+        storeFields.add(
+          g.d.dIBuilderCreateMemberType(
+            storeType,
+            branchName,
+            df,
+            line.cuint,
+            g.debugSize(branchTy),
+            0,
+            0,
+            0,
+            branchType,
+          )
+        )
+
       g.d.nimDICompositeTypeSetTypeArray(
         storeType, g.d.dIBuilderGetOrCreateArray(storeFields)
       )
@@ -1715,7 +1913,7 @@ proc debugStructFields(
       return
 
     let
-      element = g.addField(mapper, g.llType(field.typ), field)
+      element = g.addField(mapper, g.llStorageType(field.typ), field)
       name = debugFieldName(field, typ)
       (df, line) = g.debugGetLine(field)
       member = g.d.dIBuilderCreateMemberType(
@@ -1751,34 +1949,64 @@ proc debugStructType(g: LLGen, typ: PType): llvm.MetadataRef =
     ty = g.llType(typ)
     (df, line) = g.debugGetLine(typ.sym)
 
-  # Create struct before setting body in case it's recursive
-  result = g.d.dIBuilderCreateStructType(
-    df, name, df, line, g.debugSize(ty), 0, 0, nil, [], 0, nil, name
-  )
+  # Create struct/union before setting body in case it's recursive
+  result =
+    if tfUnion in typ.flags:
+      g.d.dIBuilderCreateUnionType(
+        df, name, df, line, g.debugSize(ty), 0, 0, [], 0, name
+      )
+    else:
+      g.d.dIBuilderCreateStructType(
+        df, name, df, line, g.debugSize(ty), 0, 0, nil, [], 0, nil, name
+      )
 
   g.dstructs[sig] = result
 
   var members = newSeq[MetadataRef]()
-  if tfUnion in typ.flags and ty.countStructElementTypes() > 0:
-    let
-      dl = g.m.getModuleDataLayout()
-      data = ty.structGetTypeAtIndex(0)
-      bytes = dl.aBISizeOfType(data)
-      bits = bytes * 8
-      at = g.d.dIBuilderCreateArrayType(
-        bits, 0, g.dtypes[tyUInt8], [g.d.dIBuilderGetOrCreateSubrange(0, int64(bytes))]
-      )
-      # TODO make actual union metadata instead
-      member =
-        g.d.dIBuilderCreateMemberType(result, "union", df, line, bits, 0, 0, 0, at)
-    members.add(member)
+  if tfUnion in typ.flags:
+    # All union fields overlay at offset 0
+    if typ.kind == tyObject:
+      for child in typ.n:
+        if child.kind == nkSym and not child.sym.typ.isEmptyType():
+          let
+            field = child.sym
+            (df2, line2) = g.debugGetLine(field)
+          members.add(
+            g.d.dIBuilderCreateMemberType(
+              result,
+              debugFieldName(field, typ),
+              df2,
+              line2,
+              g.debugSize(field.typ),
+              0,
+              0,
+              0,
+              g.debugType(field.typ),
+            )
+          )
+    else:
+      for tf in typ.kids:
+        if tf.isEmptyType():
+          continue
+        let
+          mline =
+            if tf.sym != nil:
+              cuint tf.sym.info.line
+            else:
+              line
+          mname = "tup" & $members.len()
+        members.add(
+          g.d.dIBuilderCreateMemberType(
+            result, mname, df, mline, g.debugSize(tf), 0, 0, 0, g.debugType(tf)
+          )
+        )
   else:
     var mapper = FieldMapper(packed: tfPacked in typ.flags)
 
     if typ.kind == tyObject:
       if typ[0] != nil:
         let supTyp = typ[0].skipTypes(skipPtrs)
-        discard g.addField(mapper, g.llType(supTyp), supTyp)
+        discard g.addField(mapper, g.llStorageType(supTyp), supTyp)
 
         let member = g.d.dIBuilderCreateMemberType(
           result, "Sup", df, line, g.debugSize(supTyp), 0, 0, 0, g.debugType(supTyp)
@@ -1807,7 +2035,7 @@ proc debugStructType(g: LLGen, typ: PType): llvm.MetadataRef =
               cuint tf.sym.info.line
             else:
               line
-          element = g.addField(mapper, g.llType(tf), tf)
+          element = g.addField(mapper, g.llStorageType(tf), tf)
           mname = "tup" & $members.len()
           msize = g.debugSize(tf)
           moffset = g.debugOffset(ty, element)
@@ -1893,16 +2121,22 @@ proc debugVariable(g: LLGen, sym: PSym, v: llvm.ValueRef, argNo = -1) =
   if g.d == nil:
     return
 
+  # DW_AT_name is the source name; the mangled form is only a linkage name
+  let vname =
+    if sym.name.s.len > 0:
+      sym.name.s
+    else:
+      g.llName(sym)
   let
     dt = g.debugType(sym.typ)
     scope = g.debugGetScope()
     (df, line) = g.debugGetLine(sym)
     vd =
       if argNo == -1:
-        g.d.dIBuilderCreateAutoVariable(scope, g.llName(sym), df, line, dt, false, 0, 0)
+        g.d.dIBuilderCreateAutoVariable(scope, vname, df, line, dt, false, 0, 0)
       else:
         g.d.dIBuilderCreateParameterVariable(
-          scope, g.llName(sym), argNo.cuint, df, line, dt, false, 0
+          scope, vname, argNo.cuint, df, line, dt, false, 0
         )
 
   discard g.d.dIBuilderInsertDeclareRecordAtEnd(
@@ -2004,7 +2238,7 @@ proc llSeqPayloadType(g: LLGen, typ: PType): llvm.TypeRef =
     st = structCreateNamed(g.lc, name)
   g.types[sig] = st
 
-  let dataTy = llvm.arrayType(g.llType(typ.elemType), 0)
+  let dataTy = llvm.arrayType(g.llStorageType(typ.elemType), 0)
   if optSeqDestructors in g.config.globalOptions:
     if typ.elemType.kind == tyEmpty:
       st.structSetBody([g.intTy])
@@ -2017,9 +2251,24 @@ proc llSeqPayloadType(g: LLGen, typ: PType): llvm.TypeRef =
       st.structSetBody([g.llGenericSeqType(), dataTy])
   st
 
+proc llStorageType(g: LLGen, typ: PType): llvm.TypeRef =
+  ## The type used for *storage* (allocas, struct/array fields, globals,
+  ## atomics): a bool occupies a byte in memory, even though its value
+  ## type is i1. Everything else is identical to `llType`. A `var`/`lent`
+  ## type is still a pointer, so it keeps `llType`'s pointer type.
+  if typ != nil and typ.kind in {tyVar, tyLent}:
+    g.llType(typ)
+  elif isBoolType(typ):
+    g.int8Ty
+  else:
+    g.llType(typ)
+
 proc llType(g: LLGen, typ: PType, deep = true): llvm.TypeRef =
   case typ.kind
-  of tyBool, tyChar, tyNil, tyTyped, tyNone:
+  of tyBool:
+    # Bool values are i1; storage is i8 (see llStorageType)
+    g.int1Ty
+  of tyChar, tyNil, tyTyped, tyNone:
     g.primitives[typ.kind]
   of tyUntyped:
     g.primitives[tyNil] # untyped params are compile-time only; dummy type
@@ -2030,7 +2279,7 @@ proc llType(g: LLGen, typ: PType, deep = true): llvm.TypeRef =
   of tyEnum:
     llvm.intTypeInContext(g.lc, g.config.getSize(typ).cuint * 8)
   of tyArray:
-    let et = g.llType(typ.elemType)
+    let et = g.llStorageType(typ.elemType)
     # Even for unchecked arrays, we use lengthord here - echo for
     # example generates unchecked arrays with correct length set, and
     # if we skip length, there will be a local stack array of length
@@ -2039,7 +2288,7 @@ proc llType(g: LLGen, typ: PType, deep = true): llvm.TypeRef =
     let n = cuint(g.config.lengthOrd(typ).toUInt)
     llvm.arrayType(et, n)
   of tyUncheckedArray:
-    let et = g.llType(typ.elemType)
+    let et = g.llStorageType(typ.elemType)
     let n = cuint(0)
     llvm.arrayType(et, n)
   of tyObject, tyTuple:
@@ -2286,7 +2535,7 @@ proc addStructFields(
     # memory based on the largest variant and the most aligned type
     let
       tags = n[0].sym
-      tagTy = g.llType(tags.typ)
+      tagTy = g.llStorageType(tags.typ)
 
     fillLocOf(tags, locField, n, OnUnknown)
     let ep = addr elements
@@ -2338,7 +2587,7 @@ proc addStructFields(
 
     fillLocOf(field, locField, n, OnUnknown)
 
-    let fieldTy = g.llType(field.typ)
+    let fieldTy = g.llStorageType(field.typ)
     let ep = addr elements
     discard g.addField(mapper, fieldTy, field) do(pad: int):
       ep[].add(llvm.arrayType(g.primitives[tyUInt8], cuint pad))
@@ -2452,7 +2701,7 @@ proc llStructType(g: LLGen, typ: PType, deep: bool): llvm.TypeRef =
     if typ[0] != nil:
       let
         supTyp = typ[0].skipTypes(skipPtrs)
-        supTy = g.llType(supTyp)
+        supTy = g.llStorageType(supTyp)
       discard g.addField(mapper, supTy, supTyp)
       elements.add(g.llStructType(supTyp, deep)) # Sup
     elif typ.hasMTypeField():
@@ -2465,7 +2714,7 @@ proc llStructType(g: LLGen, typ: PType, deep: bool): llvm.TypeRef =
       if tf.isEmptyType():
         continue
 
-      let fieldTy = g.llType(tf)
+      let fieldTy = g.llStorageType(tf)
       let ep = addr elements
       discard g.addField(mapper, fieldTy, tf) do(pad: int):
         ep[].add(llvm.arrayType(g.primitives[tyUInt8], cuint pad))
@@ -2495,8 +2744,9 @@ proc genObjectInit(g: LLGen, typ: PType, v: llvm.ValueRef, setType: bool = true)
 proc localAlloca(
     g: LLGen, typ: PType, name: string, alignment = 0, init = false
 ): llvm.ValueRef =
+  # Allocate the storage type (bool: i8), not the value type (bool: i1)
   let
-    ty = g.llType(typ)
+    ty = g.llStorageType(typ)
     v = g.localAlloca(ty, name)
     alignment =
       if alignment > 0:
@@ -2507,8 +2757,9 @@ proc localAlloca(
   v.setAlignment(cuint alignment)
 
   if init:
-    g.buildStoreNull(ty, v)
-    g.genObjectInit(typ, v)
+    g.withNoDebugLoc:
+      g.buildStoreNull(ty, v)
+      g.genObjectInit(typ, v)
   v
 
 proc localAlloca(g: LLGen, sym: PSym, n: string = "", init = false): llvm.ValueRef =
@@ -2569,11 +2820,11 @@ proc canMove(g: LLGen, n: PNode): bool =
 template withRecCase(n: PNode, ty: llvm.TypeRef, v: llvm.ValueRef, body: untyped) =
   let
     tags = n[0].sym
-    tagTy {.inject.} = g.llType(tags.typ)
+    tagTy {.inject.} = g.llStorageType(tags.typ)
     tagElement {.inject.} = g.addField(mapper, tagTy, tags)
     tagGEP {.inject.} =
       g.b.buildStructGEP2(ty, v, cuint tagElement, g.nn("vari.tag", v))
-    tag {.inject.} = g.b.buildLoad2(tagTy, tagGEP)
+    tag {.inject.} = g.buildLoad2(tagTy, tagGEP)
 
   let discUnsigned = g.isUnsigned(tags.typ)
 
@@ -2690,7 +2941,7 @@ proc genMarkerFields(
 
     g.debugUpdateLoc(field)
     let
-      element = g.addField(mapper, g.llType(field.typ), field)
+      element = g.addField(mapper, g.llStorageType(field.typ), field)
       gep = g.b.buildStructGEP2(ty, v, cuint element, g.nn("mk", field))
     g.genMarker(field.typ, gep, op)
   else:
@@ -2718,7 +2969,7 @@ proc genMarker(g: LLGen, typ: PType, v, op: llvm.ValueRef) =
     var mapper = FieldMapper(packed: tfPacked in typ.flags)
     if typ[0] != nil: # Skip super type field
       let supTyp = typ[0].skipTypes(skipPtrs)
-      discard g.addField(mapper, g.llType(supTyp), supTyp)
+      discard g.addField(mapper, g.llStorageType(supTyp), supTyp)
       g.genMarker(supTyp, v, op)
     elif typ.hasMTypeField: # Skip m_type in inheritable root object
       discard g.addField(mapper, ty, int(g.ptrBits div 8), int(g.ptrBits div 8))
@@ -2732,21 +2983,21 @@ proc genMarker(g: LLGen, typ: PType, v, op: llvm.ValueRef) =
       if tf.isEmptyType():
         continue
       let
-        element = g.addField(mapper, g.llType(tf), tf)
+        element = g.addField(mapper, g.llStorageType(tf), tf)
         gep = g.b.buildStructGEP2(ty, v, cuint element, g.nn("mk.tuple.field" & $i, v))
       g.genMarker(tf, gep, op)
   of tyRef, tySequence:
-    let vl = g.b.buildLoad2(ty, v)
+    let vl = g.buildLoad2(ty, v)
     discard g.callCompilerProc("nimGCVisit", [vl, op])
   of tyString:
     if tfHasAsgn notin typ.flags:
-      let vl = g.b.buildLoad2(ty, v)
+      let vl = g.buildLoad2(ty, v)
       discard g.callCompilerProc("nimGCVisit", [vl, op])
   of tyProc:
     if typ.callConv == ccClosure:
       let
         ve = g.buildClosureEnvGEP(v)
-        vel = g.b.buildLoad2(g.ptrTy, ve)
+        vel = g.buildLoad2(g.ptrTy, ve)
       discard g.callCompilerProc("nimGCVisit", [vel, op])
   else:
     discard
@@ -2778,10 +3029,10 @@ proc genMarkerProcBody(g: LLGen, f: llvm.ValueRef, typ: PType) =
       op.setValueName("op")
 
       let vs = g.localAlloca(v.typeOfX(), g.nn("mkr.vs", v))
-      discard g.b.buildStore(v, vs)
+      discard g.buildStore(v, vs)
 
       let ops = g.localAlloca(op.typeOfX(), g.nn("mkr.ops", op))
-      discard g.b.buildStore(op, ops)
+      discard g.buildStore(op, ops)
 
       if g.d != nil:
         let
@@ -3576,9 +3827,13 @@ proc llProcParamType(g: LLGen, s: PSym, retType: PType, foreign = false): llvm.T
     # In the C ABI, integer arguments smaller than `int` are promoted to
     # `int` (and enums are passed as `int`); only widen the declared
     # parameter type for foreign procs so the caller zeroes the upper
-    # bits of the register.
-    if foreign and t.getTypeKind() == llvm.IntegerTypeKind and t.getIntTypeWidth() < 32 and
-        s.typ.skipTypes({tyVar, tyLent, tySink}).kind notin {tyBool, tyChar}:
+    # bits of the register. A C bool is a byte, not an i1.
+    # Value parameters only: a `var`/`lent bool` is passed as a pointer
+    # to the byte, not as the byte itself (see isBoolValueType)
+    if foreign and isBoolValueType(s.typ):
+      g.int8Ty
+    elif foreign and t.getTypeKind() == llvm.IntegerTypeKind and t.getIntTypeWidth() < 32 and
+        s.typ.skipTypes({tyVar, tyLent, tySink}).kind != tyChar:
       llvm.intTypeInContext(g.lc, 32)
     else:
       t
@@ -3590,15 +3845,17 @@ proc paramStorageLoc(param: PSym): TStorageLoc =
 proc llProcType(
     g: LLGen, typ: PType, closure = false, sret = true, foreign = false
 ): llvm.TypeRef =
-  var
-    retType =
-      if typ[0] == nil:
-        g.voidTy
-      elif sret:
-        g.llType(typ[0])
-      else:
-        g.cRetLLType(typ[0])
-    argTypes = newSeq[llvm.TypeRef]()
+  var retType =
+    if typ[0] == nil:
+      g.voidTy
+    elif sret:
+      g.llType(typ[0])
+    else:
+      g.cRetLLType(typ[0])
+  # A C function returning a bool returns a byte
+  if foreign and typ[0] != nil and isBoolValueType(typ[0]):
+    retType = g.int8Ty
+  var argTypes = newSeq[llvm.TypeRef]()
 
   if sret and g.isInvalidReturnType(typ[0]):
     argTypes.add(g.ptrTy) # retType.pointerType()
@@ -3652,7 +3909,7 @@ proc fieldIndexFields(
     assert not union, "case + union not supported"
     let
       tags = n[0].sym
-      tagTy = g.llType(tags.typ)
+      tagTy = g.llStorageType(tags.typ)
       tagElement = g.addField(mapper, tagTy, tags)
 
     let tagMatch =
@@ -3685,7 +3942,7 @@ proc fieldIndexFields(
     if field.typ.isEmptyType():
       return @[]
 
-    let element = g.addField(mapper, g.llType(field.typ), field)
+    let element = g.addField(mapper, g.llStorageType(field.typ), field)
 
     let fieldMatch =
       if matchByName:
@@ -3713,7 +3970,7 @@ proc fieldIndex(g: LLGen, typ: PType, sym: PSym, matchByName = false): seq[Field
     if typ.baseClass != nil:
       # Look in base types first
       let supTyp = typ.baseClass.skipTypes(skipPtrs)
-      discard g.addField(mapper, g.llType(supTyp), supTyp)
+      discard g.addField(mapper, g.llStorageType(supTyp), supTyp)
       let s = g.fieldIndex(supTyp, sym, matchByName)
       if s.len > 0:
         return @[FieldPath((typ.n, ty, 0, nil))] & s
@@ -3732,7 +3989,7 @@ proc fieldIndex(g: LLGen, typ: PType, sym: PSym, matchByName = false): seq[Field
   if typ.kind != tyTuple:
     if typ.baseClass != nil:
       let supTyp = typ.baseClass.skipTypes(skipPtrs)
-      discard g.addField(mapper2, g.llType(supTyp), supTyp)
+      discard g.addField(mapper2, g.llStorageType(supTyp), supTyp)
       let s = g.fieldIndex(supTyp, sym, true)
       if s.len > 0:
         return @[FieldPath((typ.n, ty, 0, nil))] & s
@@ -3785,6 +4042,18 @@ proc preCast(
       else:
         g.llType(t)
     ltk = lt.getTypeKind()
+
+  # A bool target (i1) is a truthiness test, not a width conversion:
+  # truncating i8 -> i1 would map 2 to false, whereas C semantics
+  # (and buildI1) map any nonzero value to true. This also covers
+  # the float -> i1 case below, which fptoui would get wrong for
+  # fractional values.
+  if lt == g.int1Ty and isBoolType(t):
+    if atk == IntegerTypeKind:
+      return g.buildI1(ax)
+    elif atk in llvm.HalfTypeKind .. llvm.PPC_FP128TypeKind:
+      return
+        g.b.buildFCmp(llvm.RealUNE, ax, ax.typeOfX().constNull(), g.nn("pre.bool", ax))
 
   if ltk == IntegerTypeKind and atk == IntegerTypeKind and
       at.getIntTypeWidth() != lt.getIntTypeWidth():
@@ -3857,7 +4126,7 @@ proc callCompilerProc(
       # declared (Nim) parameter types, so the call type must NOT apply the
       # C-ABI integer promotion widening - doing so desynchronises the
       # declared signature from the passed arguments (bad-signature assertion).
-      (g.b.buildLoad2(g.ptrTy, f0, g.nn("dynlib.cp.load")), g.llProcType(sym.typ))
+      (g.buildLoad2(g.ptrTy, f0, g.nn("dynlib.cp.load")), g.llProcType(sym.typ))
     else:
       (f0, f0.globalGetValueType())
 
@@ -3874,13 +4143,30 @@ proc callCompilerProc(
   for a in args:
     allArgs.add(a)
 
+  # Compiler-proc bool parameters are i1, but call sites may hold a
+  # storage-form i8 (loaded from a location). Narrow only those
+  # arguments that actually cross into a bool parameter.
+  block:
+    var idx = if resSlot != nil: 1 else: 0
+    for param in sym.typ.procParams():
+      let pt = param.sym.typ.skipTypes({tyVar, tyLent, tySink})
+      if pt.kind in {tyOpenArray, tyVarargs}:
+        idx += 2
+      elif idx < allArgs.len:
+        # pt is the underlying type; a var/lent bool parameter is passed
+        # as a pointer, not a value, so only narrow value parameters.
+        # isBoolValueType also unwraps distinct/alias bool parameters.
+        if isBoolValueType(param.sym.typ):
+          allArgs[idx] = g.toBoolVal(allArgs[idx], param.sym.typ)
+        inc idx
+
   if noInvoke or g.f.nestedTryStmts.len == 0:
     let ret = g.buildCall2(fty, f, allArgs, name)
     if noReturn:
       discard g.b.buildUnreachable()
       g.b.positionBuilderAtEnd(g.getDeadBlock())
     if resSlot != nil and not noReturn:
-      return g.b.buildLoad2(g.llType(sym.typ[0]), resSlot, g.nn("cp.res.load"))
+      return g.buildLoad2(sym.typ[0], resSlot, g.nn("cp.res.load"))
     ret
   elif noReturn:
     let ret = g.buildCallOrInvokeBr(
@@ -3891,7 +4177,7 @@ proc callCompilerProc(
   else:
     let ret = g.buildCallOrInvoke(fty, f, allArgs, g.nn("call.cp." & name))
     if resSlot != nil:
-      return g.b.buildLoad2(g.llType(sym.typ[0]), resSlot, g.nn("cp.res.load"))
+      return g.buildLoad2(sym.typ[0], resSlot, g.nn("cp.res.load"))
     ret
 
 proc callBSwap(g: LLGen, v: llvm.ValueRef, n: cuint): llvm.ValueRef =
@@ -4028,7 +4314,7 @@ proc callIobFunc(g: LLGen, idx: int32): llvm.ValueRef =
     tmp = g.localAlloca(g.ptrTy, g.nn("crt.tmp"))
     iob = g.buildCall2(fty, f, [g.constInt32(idx)], g.nn("__acrt_iob_func" & $idx))
 
-  discard g.b.buildStore(iob, tmp)
+  discard g.buildStore(iob, tmp)
   tmp
 
 proc callEnviron(g: LLGen): llvm.ValueRef =
@@ -4146,7 +4432,7 @@ proc callBinOpWithOver(
           isover = g.buildI1(g.callCompilerProc(opfn, [ax, bx, res]))
 
         g.callRaise(isover, "raiseOverflow")
-        g.b.buildLoad2(res.getAllocatedType(), res)
+        g.buildLoad2(res.getAllocatedType(), res)
       else:
         g.b.buildBinOp(op, ax, bx, "rc.bin")
 
@@ -4156,16 +4442,24 @@ proc callBinOpWithOver(
     if rangeCheck:
       doRangeCheck(bo, typ)
 
-    result = g.b.buildTrunc(bo, g.llType(typ), g.nn("binop.call.trunc", a))
+    # Operands were normalised to int/int64 above; truncate back to
+    # the result type (int8/int32/...), no-op when already that width.
+    result = g.buildTruncOrExt(bo, g.llType(typ), typ)
 
-proc callExpect(g: LLGen, v: llvm.ValueRef, expected: bool): llvm.ValueRef =
+proc callExpect(g: LLGen, v: llvm.ValueRef, expected: bool, typ: PType): llvm.ValueRef =
+  # llvm.expect.i8 is a storage-level intrinsic: widen the i1 value, then
+  # narrow the i8 result back
   let
-    fty = llvm.functionType(
-      g.primitives[tyBool], [g.primitives[tyBool], g.primitives[tyBool]]
-    )
+    fty = llvm.functionType(g.int8Ty, [g.int8Ty, g.int8Ty])
     f = g.m.getOrInsertFunction("llvm.expect.i8", fty)
+    res = g.b.buildCall2(
+      fty,
+      f,
+      [g.toBoolStorage(v, typ), g.constInt8(int8(ord expected))],
+      g.nn("expect", v),
+    )
 
-  g.buildCall2(fty, f, [v, g.constInt8(int8(ord expected))], g.nn("expect", v))
+  g.toBoolVal(res, typ)
 
 proc callEhTypeIdFor(g: LLGen, v: llvm.ValueRef): llvm.ValueRef =
   let
@@ -4177,7 +4471,7 @@ proc callEhTypeIdFor(g: LLGen, v: llvm.ValueRef): llvm.ValueRef =
 proc callIsObj(g: LLGen, v: llvm.ValueRef, typ: PType): llvm.ValueRef =
   let
     # Type resides at the start of the object
-    mtype = g.b.buildLoad2(g.ptrTy, v)
+    mtype = g.buildLoad2(g.ptrTy, v)
 
   if optTinyRtti in g.config.globalOptions:
     let
@@ -4260,7 +4554,7 @@ proc genObjectInitFields(
     if field.typ.isEmptyType():
       return
 
-    let element = g.addField(mapper, g.llType(field.typ), field)
+    let element = g.addField(mapper, g.llStorageType(field.typ), field)
     if analyseObjectWithTypeField(field.typ) != frNone:
       let gep = g.b.buildStructGEP2(ty, v, cuint element, g.nn("oi", field))
       g.genObjectInit(field.typ, gep)
@@ -4287,12 +4581,12 @@ proc genObjectInit(g: LLGen, typ: PType, v: llvm.ValueRef, setType: bool) =
     if setType and not isObjLackingTypeField(xtyp):
       let ti = g.genTypeInfo(typ)
       # `mtype` field always at beginning of object
-      discard g.b.buildStore(ti, v)
+      discard g.buildStore(ti, v)
 
     var mapper = FieldMapper(packed: tfPacked in xtyp.flags)
     if xtyp[0] != nil:
       let supTyp = xtyp[0].skipTypes(skipPtrs)
-      discard g.addField(mapper, g.llType(supTyp), supTyp)
+      discard g.addField(mapper, g.llStorageType(supTyp), supTyp)
       g.genObjectInit(supTyp, v, false)
     elif xtyp.hasMTypeField(): # Skip m_type in inheritable root object
       discard g.addField(mapper, g.ptrTy, int(g.ptrBits div 8), int(g.ptrBits div 8))
@@ -4306,14 +4600,14 @@ proc genObjectInit(g: LLGen, typ: PType, v: llvm.ValueRef, setType: bool) =
         ename = typ.skipTypes(abstractInst).sym.name.s
         pname = g.constCStringPtr(ename)
 
-      discard g.b.buildStore(pname, tgt)
+      discard g.buildStore(pname, tgt)
   of tyTuple:
     var mapper = FieldMapper(packed: tfPacked in typ.flags)
     for i, tf in xtyp.ikids:
       if tf.isEmptyType():
         continue
 
-      let element = g.addField(mapper, g.llType(tf), tf)
+      let element = g.addField(mapper, g.llStorageType(tf), tf)
       if analyseObjectWithTypeField(tf) != frNone:
         let gep = g.b.buildStructGEP2(ty, v, cuint element, g.nn("oi.field" & $i, v))
         g.genObjectInit(tf, gep)
@@ -4327,7 +4621,7 @@ proc externGlobal(g: LLGen, s: PSym): LLValue =
   # the std library
   let
     name = g.llName(s)
-    t = g.llType(s.typ)
+    t = g.llStorageType(s.typ)
   case name
   of "errno":
     LLValue(v: g.callErrno(""))
@@ -4364,13 +4658,15 @@ proc genLocal(g: LLGen, n: PNode): LLValue =
 
   let lv = LLValue(v: g.localAlloca(s), lode: n, storage: s.loc.storage)
   g.symbols[s.id] = lv
+  if g.d != nil and s.kind in {skVar, skLet, skForVar}:
+    g.debugVariable(s, lv.v)
   lv
 
 proc genGlobal(g: LLGen, n: PNode, isConst: bool): LLValue =
   let
     sym = n.sym
     typ = sym.typ.skipTypes(abstractInst)
-    ty = g.llType(typ)
+    ty = g.llStorageType(typ)
     name = g.llName(sym)
 
   if sym.id in g.symbols:
@@ -4446,8 +4742,9 @@ proc initLocalVar(
     # This is a conservative estimate - in some cases it leads to dead zero
     # stores (TODO: figure it out)
     if not immediateAssign or not supportsMemset(t):
-      g.buildStoreNull(g.lltype(t), v)
-      g.genObjectInit(t, v)
+      g.withNoDebugLoc:
+        g.buildStoreNull(g.llStorageType(t), v)
+        g.genObjectInit(t, v)
 
 proc isAssignedImmediately(g: LLGen, n: PNode): bool {.inline.} =
   if n.kind == nkEmpty:
@@ -4464,7 +4761,7 @@ template withRangeItems(il: untyped, typ: PType, n: PNode, body: untyped) =
 
   # loop! init idx
   let i = g.localAlloca(ax.typeOfX(), g.nn("rng.i", n))
-  discard g.b.buildStore(ax, i)
+  discard g.buildStore(ax, i)
 
   let
     rcmp = g.b.appendBasicBlockInContext(g.lc, g.nn("rng.cmp", n))
@@ -4476,7 +4773,7 @@ template withRangeItems(il: untyped, typ: PType, n: PNode, body: untyped) =
 
   # check idx
   g.b.positionBuilderAtEnd(rcmp)
-  let il = g.b.buildLoad2(i.getAllocatedType(), i)
+  let il = g.buildLoad2(i.getAllocatedType(), i)
   let cond = g.b.buildICmp(llvm.IntSLE, il, b, g.nn("rng.sle", n))
   discard g.b.buildCondBr(cond, rloop, rdone)
 
@@ -4487,7 +4784,7 @@ template withRangeItems(il: untyped, typ: PType, n: PNode, body: untyped) =
 
   # inc idx
   let next = g.b.buildAdd(il, constInt(il.typeOfX(), 1, llvm.False), g.nn("rng.inc", n))
-  discard g.b.buildStore(next, i)
+  discard g.buildStore(next, i)
   # back to comparison
   discard g.b.buildBr(rcmp)
 
@@ -4504,14 +4801,14 @@ proc genFakeImpl(g: LLGen, s: PSym, f: llvm.ValueRef): bool =
       g.withBlock(appendBasicBlockInContext(g.lc, f, g.nn("entry.fake", s))):
         let
           gep = g.buildClosurePrcGEP(f.getParam(0))
-          p = g.b.buildLoad2(g.ptrTy, gep)
+          p = g.buildLoad2(g.ptrTy, gep)
         discard g.b.buildRet(p)
       return true
     of "rawEnv":
       g.withBlock(appendBasicBlockInContext(g.lc, f, g.nn("entry.fake", s))):
         let
           gep = g.buildClosureEnvGEP(f.getParam(0))
-          p = g.b.buildLoad2(g.ptrTy, gep)
+          p = g.buildLoad2(g.ptrTy, gep)
         discard g.b.buildRet(p)
       return true
     of "finished":
@@ -4519,11 +4816,10 @@ proc genFakeImpl(g: LLGen, s: PSym, f: llvm.ValueRef): bool =
       g.withBlock(appendBasicBlockInContext(g.lc, f, g.nn("entry.fake", s))):
         let
           gep = g.buildClosureEnvGEP(f.getParam(0))
-          env = g.b.buildLoad2(g.ptrTy, gep)
+          env = g.buildLoad2(g.ptrTy, gep)
           stateGep = g.b.buildInboundsGEP2(g.intTy, env, [g.gep1], g.nn("state", env))
-          state = g.b.buildLoad2(g.intTy, stateGep)
-          cmp =
-            g.buildI8(g.b.buildICmp(llvm.IntSLT, state, g.ni0, g.nn("finished.cmp", s)))
+          state = g.buildLoad2(g.intTy, stateGep)
+          cmp = g.b.buildICmp(llvm.IntSLT, state, g.ni0, g.nn("finished.cmp", s))
         discard g.b.buildRet(cmp)
       return true
     of "addInt", "subInt", "mulInt", "addInt64", "subInt64", "mulInt64":
@@ -4570,7 +4866,7 @@ proc genResetFields(
     g.debugUpdateLoc(field)
 
     let
-      element = g.addField(mapper, g.llType(field.typ), field)
+      element = g.addField(mapper, g.llStorageType(field.typ), field)
       gep = g.b.buildStructGEP2(ty, v, cuint element, g.nn("reset", field))
     g.callReset(field.typ, gep)
   else:
@@ -4582,7 +4878,7 @@ proc genReset(g: LLGen, typ: PType, v: LLValue) =
     ty = g.llType(typ)
 
   if supportsMemset(typ):
-    g.buildStoreNull(ty, v.v)
+    g.buildStoreNull(g.llStorageType(typ), v.v)
   else:
     case typ.kind
     of tyArray:
@@ -4597,7 +4893,7 @@ proc genReset(g: LLGen, typ: PType, v: LLValue) =
 
       if typ[0] != nil:
         let supTyp = typ[0].skipTypes(skipPtrs)
-        discard g.addField(mapper, g.llType(supTyp), supTyp)
+        discard g.addField(mapper, g.llStorageType(supTyp), supTyp)
         g.callReset(supTyp, v)
       elif typ.hasMTypeField(): # Skip m_type in inheritable root object
         discard g.addField(mapper, g.ptrTy, int(g.ptrBits div 8), int(g.ptrBits div 8))
@@ -4609,7 +4905,7 @@ proc genReset(g: LLGen, typ: PType, v: LLValue) =
         if tf.isEmptyType():
           continue
         let
-          element = g.addField(mapper, g.llType(tf), tf)
+          element = g.addField(mapper, g.llStorageType(tf), tf)
           gep = g.b.buildStructGEP2(ty, v, cuint element, g.nn("reset.field" & $i, v))
         g.callReset(tf, gep)
     of tyString, tyRef, tySequence:
@@ -4674,7 +4970,7 @@ proc callReset(g: LLGen, typ: PType, v: LLValue) =
     ty = g.llType(typ)
 
   if optSeqDestructors in g.config.globalOptions or supportsMemset(typ): # Fast path
-    g.buildStoreNull(ty, v.v)
+    g.buildStoreNull(g.llStorageType(typ), v.v)
     # the zero-store wipes the object's type header (and any embedded object
     # type headers); restore them so the value is a valid default again
     g.genObjectInit(typ, v.v)
@@ -4714,7 +5010,7 @@ proc genAssignFields(
       withRecCase(n, ty, src):
         let destTagGEP =
           g.b.buildStructGEP2(ty, dest, cuint tagElement, g.nn("asgn.tagd", dest))
-        discard g.b.buildStore(tag, destTagGEP)
+        discard g.buildStore(tag, destTagGEP)
 
         let destGEP = g.b.buildStructGEP2(
           ty, dest, cuint storeElement, g.nn("vari.dest.branch", dest)
@@ -4731,7 +5027,7 @@ proc genAssignFields(
     g.debugUpdateLoc(field)
 
     let
-      element = g.addField(mapper, g.llType(field.typ), field)
+      element = g.addField(mapper, g.llStorageType(field.typ), field)
       gepd = g.b.buildStructGEP2(ty, dest, cuint element, g.nn("asgn.d", field))
       geps = g.b.buildStructGEP2(ty, src, cuint element, g.nn("asgn.s", field))
     g.callAssign(field.typ, gepd, geps, shallow)
@@ -4767,7 +5063,7 @@ proc loadNimSeqShallow(g: LLGen, srcl, shallow: llvm.ValueRef): llvm.ValueRef =
   g.b.positionBuilderAtEnd(lnotshallow)
   let
     cap = g.buildNimSeqCapGEP(srcl)
-    capl = g.b.buildLoad2(g.intTy, cap)
+    capl = g.buildLoad2(g.intTy, cap)
     shallowCap =
       g.b.buildAnd(capl, g.constNimInt(seqShallowFlag), g.nn("lnss.flag", capl))
     shallowCapBool = g.b.buildICmp(
@@ -4813,7 +5109,7 @@ proc genAssign(g: LLGen, typ: PType, dest, src, shallow: llvm.ValueRef) =
 
       if typ[0] != nil: # Skip super type field
         let supTyp = typ[0].skipTypes(skipPtrs)
-        discard g.addField(mapper, g.llType(supTyp), supTyp)
+        discard g.addField(mapper, g.llStorageType(supTyp), supTyp)
         g.callAssign(supTyp, dest, src, shallow, false)
       elif typ.hasMTypeField: # Skip m_type in inheritable root object
         discard g.addField(mapper, g.ptrTy, int(g.ptrBits div 8), int(g.ptrBits div 8))
@@ -4825,20 +5121,20 @@ proc genAssign(g: LLGen, typ: PType, dest, src, shallow: llvm.ValueRef) =
         if tf.isEmptyType():
           continue
         let
-          element = g.addField(mapper, g.llType(tf), tf)
+          element = g.addField(mapper, g.llStorageType(tf), tf)
           gepd =
             g.b.buildStructGEP2(ty, dest, cuint element, g.nn("asgn.field" & $i, dest))
           geps =
             g.b.buildStructGEP2(ty, src, cuint element, g.nn("asgn.field" & $i, src))
         g.callAssign(tf, gepd, geps, shallow)
     of tyString:
-      let srcl = g.b.buildLoad2(ty, src)
+      let srcl = g.buildLoad2(ty, src)
 
       if optSeqDestructors in g.config.globalOptions:
-        discard g.b.buildStore(srcl, dest)
+        discard g.buildStore(srcl, dest)
       else:
         let
-          srcl = g.b.buildLoad2(g.ptrTy, src)
+          srcl = g.buildLoad2(g.ptrTy, src)
           pre = g.b.getInsertBlock()
           lcopy = g.b.appendBasicBlockInContext(g.lc, g.nn("asgn.copy", srcl))
           lasgn = g.b.appendBasicBlockInContext(g.lc, g.nn("asgn.asgn", srcl))
@@ -4860,11 +5156,11 @@ proc genAssign(g: LLGen, typ: PType, dest, src, shallow: llvm.ValueRef) =
 
         g.callUnsureAsgnRef(dest, phi)
     of tyRef:
-      let srcl = g.b.buildLoad2(g.ptrTy, src)
+      let srcl = g.buildLoad2(g.ptrTy, src)
       g.callUnsureAsgnRef(dest, srcl)
     of tySequence:
       let
-        srcl = g.b.buildLoad2(g.ptrTy, src)
+        srcl = g.buildLoad2(g.ptrTy, src)
         shallowCond = g.loadNimSeqShallow(srcl, shallow)
         pre = g.b.getInsertBlock()
         lcopy = g.b.appendBasicBlockInContext(g.lc, g.nn("asgn.copy", srcl))
@@ -4882,7 +5178,7 @@ proc genAssign(g: LLGen, typ: PType, dest, src, shallow: llvm.ValueRef) =
           if supportsCopyMem(elemTyp):
             let srcc =
               g.callCompilerProc("nimNewSeqOfCap", [g.genTypeInfoV1(typ), seqlen])
-            discard g.b.buildStore(seqlen, srcc)
+            discard g.buildStore(seqlen, srcc)
 
             let
               srcp = g.buildNimSeqDataGEP(seqTy, srcl)
@@ -4913,19 +5209,19 @@ proc genAssign(g: LLGen, typ: PType, dest, src, shallow: llvm.ValueRef) =
         block:
           let
             srcp = g.buildClosurePrcGEP(src)
-            srcl = g.b.buildLoad2(g.ptrTy, srcp)
+            srcl = g.buildLoad2(g.ptrTy, srcp)
             destp = g.buildClosurePrcGEP(dest)
 
-          discard g.b.buildStore(srcl, destp)
+          discard g.buildStore(srcl, destp)
         block:
           let
             srce = g.buildClosureEnvGEP(src)
-            srcl = g.b.buildLoad2(g.ptrTy, srce)
+            srcl = g.buildLoad2(g.ptrTy, srce)
             destp = g.buildClosureEnvGEP(dest)
           g.callUnsureAsgnRef(destp, srcl)
       else:
-        let srcl = g.b.buildLoad2(g.ptrTy, src)
-        discard g.b.buildStore(srcl, dest)
+        let srcl = g.buildLoad2(g.ptrTy, src)
+        discard g.buildStore(srcl, dest)
     else:
       g.config.internalError("Unexpected kind in genAssign: " & $typ.kind)
 
@@ -4982,7 +5278,7 @@ proc callAssign(
   let typ = skipTypes(typ, abstractInst)
 
   if checkType and typ.kind == tyObject and not isObjLackingTypeField(typ):
-    let mtype = g.b.buildLoad2(g.ptrTy, src)
+    let mtype = g.buildLoad2(g.ptrTy, src)
     g.withNotNil(mtype):
       discard g.callCompilerProc("chckObjAsgn", [mtype, g.genTypeInfoV1(typ)])
 
@@ -4990,7 +5286,7 @@ proc callAssign(
     let size = g.constStoreSize(g.llType(typ))
     g.callMemcpy(dest, src, size)
   elif typ.kind == tyRef:
-    let srcl = g.b.buildLoad2(g.ptrTy, src)
+    let srcl = g.buildLoad2(g.ptrTy, src)
     g.callUnsureAsgnRef(dest, srcl)
   else:
     let
@@ -5032,7 +5328,6 @@ proc addNimFunction(g: LLGen, sym: PSym): llvm.ValueRef =
     ty = g.llProcType(
       typ, typ.callConv == ccClosure, sret = not cRet, foreign = isForeignProc(sym)
     )
-
     f = g.addNimFunction(name, ty)
 
   if sfNoReturn in sym.flags:
@@ -5300,6 +5595,8 @@ proc genFunctionWithBody(g: LLGen, s: PSym): LLValue =
           res.incl(sfNoInit)
         if not g.isInvalidReturnType(res.typ):
           let resv = g.genLocal(resNode)
+          # The result slot holds the storage type; ret[0] is the value
+          # type the caller returns (bool: i1)
           ret = (g.llType(res.typ), resv.v)
           g.initLocalVar(res, res.typ, ret[1], false)
         else:
@@ -5329,12 +5626,12 @@ proc genFunctionWithBody(g: LLGen, s: PSym): LLValue =
           argLen.setValueName(g.llName(param.sym) & "len")
 
           let av = g.localAlloca(g.llOpenArrayType(), g.nn("arg", arg))
-          discard g.b.buildStore(arg, g.buildOpenArrayDataGEP(av))
-          discard g.b.buildStore(argLen, g.buildOpenArrayLenGEP(av))
+          discard g.buildStore(arg, g.buildOpenArrayDataGEP(av))
+          discard g.buildStore(argLen, g.buildOpenArrayLenGEP(av))
 
           if symTyp.kind in {tyVar, tyLent}:
             let avp = g.localAlloca(g.ptrTy, g.nn("var", av))
-            discard g.b.buildStore(av, avp)
+            discard g.buildStore(av, avp)
 
             g.debugVariable(param.sym, avp, i)
 
@@ -5346,11 +5643,21 @@ proc genFunctionWithBody(g: LLGen, s: PSym): LLValue =
             g.symbols[param.sym.id] =
               LLValue(v: av, lode: param, storage: param.sym.loc.storage)
         else:
-          let av = g.localAlloca(arg.typeOfX(), g.nn("arg", arg))
+          # The argument slot holds the argument in its passed form:
+          # a pointer for pass-as-pointer parameters (array/object
+          # storage type would be too small to hold it), otherwise the
+          # storage type (bool: i8). The typed buildStore below widens
+          # an incoming i1 bool into its i8 slot.
+          let avTy =
+            if g.llPassAsPtr(param.sym, typ[0]):
+              g.ptrTy
+            else:
+              g.llStorageType(symTyp)
+          let av = g.localAlloca(avTy, g.nn("arg", arg))
           if not g.llPassAsPtr(param.sym, typ[0]):
             av.setAlignment(cuint g.getBestAlign(symTyp, arg.typeOfX()))
 
-          discard g.b.buildStore(arg, av)
+          discard g.buildStore(symTyp, arg, av)
 
           g.debugVariable(param.sym, av, i + 1)
 
@@ -5371,7 +5678,7 @@ proc genFunctionWithBody(g: LLGen, s: PSym): LLValue =
           g.config.internalError(s.ast.info, "env missing")
         let lx = g.b.buildBitCast(g.f.clenv, lt, g.nn("ClEnvX"))
         let av = g.localAlloca(lx.typeOfX(), g.nn("ClEnvX.a"))
-        discard g.b.buildStore(lx, av)
+        discard g.buildStore(lx, av)
         g.symbols[ls.sym.id] = LLValue(v: av)
 
         g.debugVariable(ls.sym, av, i + 1)
@@ -5391,7 +5698,16 @@ proc genFunctionWithBody(g: LLGen, s: PSym): LLValue =
 
     g.withBlock(g.section(g.f, secReturn)):
       if ret[1] != nil:
-        discard g.b.buildRet(g.b.buildLoad2(ret[0], ret[1]))
+        # Load the result slot in storage form (bool: i8) and narrow
+        # only when the return type is a bool value (i1) - a `lent`
+        # bool return is a pointer, not a value.
+        let loaded = g.buildLoad2(typ[0], ret[1])
+        discard g.b.buildRet(
+          if isBoolValueType(typ[0]):
+            g.toBoolVal(loaded, typ[0])
+          else:
+            loaded
+        )
       else:
         if sfNoReturn in s.flags:
           discard g.b.buildUnreachable()
@@ -5426,6 +5742,14 @@ proc getWeak(n: PNode): bool =
     n.intVal != 0
   else:
     false
+
+proc atomicValIn(g: LLGen, v: llvm.ValueRef, typ: PType): llvm.ValueRef =
+  ## A value destined for atomic memory: bools are widened i1 -> i8
+  g.toBoolStorage(v, typ)
+
+proc atomicValOut(g: LLGen, v: llvm.ValueRef, typ: PType): llvm.ValueRef =
+  ## A value read back from atomic memory: bools are narrowed i8 -> i1
+  g.toBoolVal(v, typ)
 
 proc genAtomicRMW(
     g: LLGen,
@@ -5487,7 +5811,7 @@ proc genFakeCall(g: LLGen, n: PNode, o: var LLValue, load: bool): bool =
       r = g.b.buildCall2(fty, intr, @[a, b], g.nn(op & ".ovf", n))
       val = g.b.buildExtractValue(r, 0, g.nn(op & ".val", n))
       flag = g.b.buildExtractValue(r, 1, g.nn(op & ".flag", n))
-    discard g.b.buildStore(val, res)
+    discard g.buildStore(val, res)
     o = LLValue(v: flag)
     return true
   of "nimModInt", "nimModInt64":
@@ -5496,7 +5820,7 @@ proc genFakeCall(g: LLGen, n: PNode, o: var LLValue, load: bool): bool =
       a = g.genNode(n[1], true).v
       b = g.genNode(n[2], true).v
       res = g.genNode(n[3], true).v
-    discard g.b.buildStore(g.b.buildSRem(a, b, g.nn("srem", n)), res)
+    discard g.buildStore(g.b.buildSRem(a, b, g.nn("srem", n)), res)
     o = LLValue(v: g.constInt1(false))
     return true
   else:
@@ -5512,28 +5836,30 @@ proc genFakeCall(g: LLGen, n: PNode, o: var LLValue, load: bool): bool =
       let p = g.genNode(n[1], true).v
       case s.name.s
       of "atomicLoadN":
-        let mem = getOrdering(n[2])
-        o = LLValue(v: g.b.buildLoad2(g.llType(n[1].typ.elemType), p))
-        o.v.setOrdering(mem)
+        let
+          mem = getOrdering(n[2])
+          ld = g.buildLoad2(n[1].typ.elemType, p)
+        ld.setOrdering(mem)
+        o = LLValue(v: g.atomicValOut(ld, n[1].typ.elemType))
       of "atomicLoad":
         let
           ret = g.genNode(n[2], true).v
           mem = getOrdering(n[3])
-          ld = g.b.buildLoad2(g.llType(n[1].typ.elemType), p)
+          ld = g.buildLoad2(n[1].typ.elemType, p)
         ld.setOrdering(mem)
-        discard g.b.buildStore(ld, ret)
+        discard g.buildStore(ld, ret)
       of "atomicStoreN":
         let
-          val = g.genNode(n[2], true).v
+          val = g.atomicValIn(g.genNode(n[2], true).v, n[2].typ)
           mem = getOrdering(n[3])
-          ax = g.b.buildStore(val, p)
+          ax = g.buildStore(val, p)
         ax.setOrdering(mem)
       of "atomicStore":
         let
           valp = g.genNode(n[2], true).v
           mem = getOrdering(n[3])
-          val = g.b.buildLoad2(g.llType(n[2].typ.elemType), valp)
-          ax = g.b.buildStore(val, p)
+          val = g.buildLoad2(n[2].typ.elemType, valp)
+          ax = g.buildStore(val, p)
         ax.setOrdering(mem)
       of "atomicExchangeN":
         let
@@ -5541,30 +5867,41 @@ proc genFakeCall(g: LLGen, n: PNode, o: var LLValue, load: bool): bool =
           mem = getOrdering(n[3])
 
         o = LLValue(
-          v: g.b.buildAtomicRMW(llvm.AtomicRMWBinOpXchg, p, val, mem, llvm.False)
+          v: g.atomicValOut(
+            g.b.buildAtomicRMW(
+              llvm.AtomicRMWBinOpXchg, p, g.atomicValIn(val, n[2].typ), mem, llvm.False
+            ),
+            n[1].typ.elemType,
+          )
         )
       of "atomicExchange":
         let
           valp = g.genNode(n[2], true).v
           retp = g.genNode(n[3], true).v
           mem = getOrdering(n[4])
-          val = g.b.buildLoad2(g.llType(n[2].typ.elemType), valp)
-          old = g.b.buildAtomicRMW(llvm.AtomicRMWBinOpXchg, p, val, mem, llvm.False)
-        discard g.b.buildStore(old, retp)
+          val = g.buildLoad2(n[2].typ.elemType, valp)
+          old = g.b.buildAtomicRMW(
+            llvm.AtomicRMWBinOpXchg,
+            p,
+            g.atomicValIn(val, n[2].typ.elemType),
+            mem,
+            llvm.False,
+          )
+        discard g.buildStore(old, retp)
       of "atomicCompareExchangeN", "atomicCompareExchange":
         let
           expectedp = g.genNode(n[2], true).v
           desiredv = g.genNode(n[3], true).v
           desired =
             if s.name.s == "atomicCompareExchangeN":
-              desiredv
+              g.atomicValIn(desiredv, n[3].typ)
             else:
-              g.b.buildLoad2(g.llType(n[3].typ.elemType), desiredv)
+              g.buildLoad2(n[3].typ.elemType, desiredv)
           weak = getWeak(n[4])
           success = getOrdering(n[5])
           failure = getOrdering(n[6])
 
-          expected = g.b.buildLoad2(g.llType(n[2].typ.elemType), expectedp)
+          expected = g.buildLoad2(n[2].typ.elemType, expectedp)
           x = g.b.buildAtomicCmpXchg(p, expected, desired, success, failure, llvm.False)
           ok = g.b.buildExtractValue(x, 1.cuint, g.nn("cas.b", n))
           lfail = g.b.appendBasicBlockInContext(g.lc, g.nn("cas.fail", n))
@@ -5581,12 +5918,12 @@ proc genFakeCall(g: LLGen, n: PNode, o: var LLValue, load: bool): bool =
 
         let loaded = g.b.buildExtractValue(x, 0.cuint, g.nn("cas.b", n))
 
-        discard g.b.buildStore(loaded, expectedp)
+        discard g.buildStore(loaded, expectedp)
         discard g.b.buildBr(ldone)
 
         g.b.positionBuilderAtEnd(ldone)
 
-        o = LLValue(v: g.buildI8(ok))
+        o = LLValue(v: ok)
       else: # binary operations
         let
           val = g.genNode(n[2], true).v
@@ -5608,7 +5945,12 @@ proc genFakeCall(g: LLGen, n: PNode, o: var LLValue, load: bool): bool =
             else:
               raiseAssert $s.name.s
           retOld = s.name.s.startsWith("atomicFetch")
-        o = LLValue(v: g.genAtomicRMW(op, p, val, mem, retOld))
+        o = LLValue(
+          v: g.atomicValOut(
+            g.genAtomicRMW(op, p, g.atomicValIn(val, n[2].typ), mem, retOld),
+            n[1].typ.elemType,
+          )
+        )
       return true
     of "atomicTestAndSet":
       # (p, mem): byte test-and-set - set to 1, return whether it was already set
@@ -5618,14 +5960,14 @@ proc genFakeCall(g: LLGen, n: PNode, o: var LLValue, load: bool): bool =
         old =
           g.b.buildAtomicRMW(llvm.AtomicRMWBinOpXchg, p, g.nb[true], mem, llvm.False)
         res = g.b.buildICmp(llvm.IntNE, old, g.nb[false], g.nn("tas.res", n))
-      o = LLValue(v: g.buildI8(res))
+      o = LLValue(v: res)
       return true
     of "atomicClear":
       # (p, mem): set the byte to 0
       let
         p = g.genNode(n[1], true).v
         mem = getOrdering(n[2])
-        x = g.b.buildStore(g.nb[false], p)
+        x = g.buildStore(g.nb[false], p)
       x.setOrdering(mem)
       return true
     of "atomicThreadFence":
@@ -5654,18 +5996,18 @@ proc genFakeCall(g: LLGen, n: PNode, o: var LLValue, load: bool): bool =
           r8,
           g.nn("lf.c", n),
         )
-      o = LLValue(v: g.buildI8(res))
+      o = LLValue(v: res)
       return true
     of "cas":
       let
         p = g.genNode(n[1], true).v
-        expected = g.genNode(n[2], true).v
-        desired = g.genNode(n[3], true).v
+        expected = g.atomicValIn(g.genNode(n[2], true).v, n[2].typ)
+        desired = g.atomicValIn(g.genNode(n[3], true).v, n[3].typ)
         x = g.b.buildAtomicCmpXchg(
           p, expected, desired, llvm.AtomicOrderingSequentiallyConsistent,
           llvm.AtomicOrderingSequentiallyConsistent, llvm.False,
         )
-      o = LLValue(v: g.buildI8(g.b.buildExtractValue(x, 1.cuint, g.nn("cas.b", n))))
+      o = LLValue(v: g.b.buildExtractValue(x, 1.cuint, g.nn("cas.b", n)))
       return true
     of "cpuRelax":
       if g.config.target.targetCPU in [cpuI386, cpuAmd64]:
@@ -5680,7 +6022,7 @@ proc genFakeCall(g: LLGen, n: PNode, o: var LLValue, load: bool): bool =
     case s.name.s
     of "likelyProc", "unlikelyProc":
       let tmp = g.genNode(n[1], true)
-      o = LLValue(v: g.callExpect(tmp.v, s.name.s == "likelyProc"))
+      o = LLValue(v: g.callExpect(tmp.v, s.name.s == "likelyProc", n[1].typ))
       return true
     of "getCurrentException":
       let ax = g.callCompilerProc("nlvmGetCurrentException", [], noInvoke = true)
@@ -5690,7 +6032,7 @@ proc genFakeCall(g: LLGen, n: PNode, o: var LLValue, load: bool): bool =
             ax
           else:
             let tmp = g.localAlloca(ax.typeOfX, g.nn("tmp", ax))
-            discard g.b.buildStore(ax, tmp)
+            discard g.buildStore(ax, tmp)
             tmp
       )
       return true
@@ -5711,7 +6053,7 @@ proc genFakeCall(g: LLGen, n: PNode, o: var LLValue, load: bool): bool =
             ax
           else:
             let tmp = g.localAlloca(ax.typeOfX, g.nn("tmp", ax))
-            discard g.b.buildStore(ax, tmp)
+            discard g.buildStore(ax, tmp)
             tmp
       )
       return true
@@ -5807,7 +6149,7 @@ proc genFakeCall(g: LLGen, n: PNode, o: var LLValue, load: bool): bool =
       else:
         # the caller wants a pointer (e.g. to copy the struct into a local)
         let v = g.localAlloca(retTy, g.nn("divmod.res.ptr", n))
-        discard g.b.buildStore(res, v)
+        discard g.buildStore(res, v)
         o = LLValue(v: v)
       return true
     of "floor", "ceil", "trunc":
@@ -5815,7 +6157,7 @@ proc genFakeCall(g: LLGen, n: PNode, o: var LLValue, load: bool): bool =
       return true
     of "isNaN":
       let v = g.genNode(n[1], true).v
-      o = LLValue(v: g.buildI8(g.b.buildFCmp(llvm.RealUNO, v, v, g.nn("isnan", n))))
+      o = LLValue(v: g.b.buildFCmp(llvm.RealUNO, v, v, g.nn("isnan", n)))
       return true
   of "atomics":
     case s.name.s
@@ -5826,13 +6168,13 @@ proc genFakeCall(g: LLGen, n: PNode, o: var LLValue, load: bool): bool =
         x = g.b.buildAtomicRMW(llvm.AtomicRMWBinOpXchg, p0, g.nb[true], mem, llvm.False)
         cmp = g.b.buildICmp(llvm.IntNE, x, g.constInt8(0), g.nn("tas.ret"))
 
-      o = LLValue(v: g.buildI8(cmp))
+      o = LLValue(v: cmp)
       return true
     of "clear":
       let
         p0 = g.genNode(n[1], false).v
         mem = getOrdering(n[2])
-        x = g.b.buildStore(g.nb[false], p0)
+        x = g.buildStore(g.nb[false], p0)
 
       x.setOrdering(mem)
       return true
@@ -5848,16 +6190,16 @@ proc genFakeCall(g: LLGen, n: PNode, o: var LLValue, load: bool): bool =
       let
         p0 = g.genNode(n[1], false).v
         mem = getOrdering(n[2])
-        ld = g.b.buildLoad2(g.llType(n[1].typ.elemType), p0)
+        ld = g.buildLoad2(n[1].typ.elemType, p0)
       ld.setOrdering(mem)
-      o = LLValue(v: ld)
+      o = LLValue(v: g.atomicValOut(ld, n[1].typ.elemType))
       return true
     of "atomic_store_explicit":
       let
         p0 = g.genNode(n[1], false).v
-        p1 = g.genNode(n[2], true).v
+        p1 = g.atomicValIn(g.genNode(n[2], true).v, n[2].typ)
         mem = getOrdering(n[3])
-        ax = g.b.buildStore(p1, p0)
+        ax = g.buildStore(p1, p0)
       ax.setOrdering(mem)
       return true
     of "atomic_exchange_explicit":
@@ -5865,7 +6207,14 @@ proc genFakeCall(g: LLGen, n: PNode, o: var LLValue, load: bool): bool =
         p0 = g.genNode(n[1], false).v
         p1 = g.genNode(n[2], true).v
         mem = getOrdering(n[3])
-      o = LLValue(v: g.b.buildAtomicRMW(AtomicRMWBinOpXchg, p0, p1, mem, llvm.False))
+      o = LLValue(
+        v: g.atomicValOut(
+          g.b.buildAtomicRMW(
+            AtomicRMWBinOpXchg, p0, g.atomicValIn(p1, n[2].typ), mem, llvm.False
+          ),
+          n[1].typ.elemType,
+        )
+      )
       return true
     of "atomic_compare_exchange_strong_explicit",
         "atomic_compare_exchange_weak_explicit":
@@ -5875,16 +6224,18 @@ proc genFakeCall(g: LLGen, n: PNode, o: var LLValue, load: bool): bool =
         p2 = g.genNode(n[3], true).v
         ord1 = getOrdering(n[4])
         ord2 = getOrdering(n[5])
-        l1 = g.b.buildLoad2(g.llType(n[2].typ.elemType), p1)
-        x = g.b.buildAtomicCmpXchg(p0, l1, p2, ord1, ord2, llvm.False)
+        l1 = g.buildLoad2(n[2].typ.elemType, p1)
+        x = g.b.buildAtomicCmpXchg(
+          p0, l1, g.atomicValIn(p2, n[3].typ), ord1, ord2, llvm.False
+        )
         ok = g.b.buildExtractValue(x, 1.cuint, g.nn("cas.b", n))
         loaded = g.b.buildExtractValue(x, 0.cuint, g.nn("cas.b", n))
 
       if s.name.s == "atomic_compare_exchange_weak_explicit":
         x.setWeak(llvm.True)
-      discard g.b.buildStore(loaded, p1)
+      discard g.buildStore(loaded, p1)
 
-      o = LLValue(v: g.buildI8(ok))
+      o = LLValue(v: ok)
       return true
     of "atomic_fetch_add_explicit", "atomic_fetch_sub_explicit",
         "atomic_fetch_and_explicit", "atomic_fetch_or_explicit",
@@ -5901,7 +6252,12 @@ proc genFakeCall(g: LLGen, n: PNode, o: var LLValue, load: bool): bool =
           of "atomic_fetch_or_explicit": llvm.AtomicRMWBinOpOr
           else: llvm.AtomicRMWBinOpXor
 
-      o = LLValue(v: g.b.buildAtomicRMW(op, p0, p1, mem, llvm.False))
+      o = LLValue(
+        v: g.atomicValOut(
+          g.b.buildAtomicRMW(op, p0, g.atomicValIn(p1, n[2].typ), mem, llvm.False),
+          n[1].typ.elemType,
+        )
+      )
       return true
   of "endians":
     case s.name.s
@@ -5987,7 +6343,8 @@ proc genBoundsCheckArray(g: LLGen, arr, firstOrd, lastOrd, a, b: llvm.ValueRef) 
 
 proc buildLoadVar(g: LLGen, typ: PType, v: llvm.ValueRef): llvm.ValueRef =
   if typ.skipTypes(abstractInst).kind in {tyVar, tyLent}:
-    g.b.buildLoad2(g.llType(last(typ.skipTypes(abstractInst))), v)
+    # Load the pointee in storage form (bool: i8), lazy as buildLoad2.
+    g.buildLoad2(last(typ.skipTypes(abstractInst)), v)
   else:
     v
 
@@ -6065,7 +6422,7 @@ proc genOpenArrayConv(
           ty = g.llType(typ.last())
           seqTy = g.llSeqPayloadType(typ.last())
         var v = g.genNode(n, true).v
-        v = g.b.buildLoad2(ty, v)
+        v = g.buildLoad2(ty, v)
         (g.getNimSeqDataPtr(seqTy, v), g.loadNimSeqLen(v))
       of tyArray:
         (g.genNode(n, true).v, g.constNimInt(g.config.lengthOrd(typ.last)))
@@ -6077,8 +6434,8 @@ proc genOpenArrayConv(
           data = g.buildOpenArrayDataGEP(v)
 
         (
-          g.b.buildLoad2(g.ptrTy, data, "bbbbbbbb"),
-          g.b.buildLoad2(g.primitives[tyInt], len, "aaaaaaaa"),
+          g.buildLoad2(g.ptrTy, data, "bbbbbbbb"),
+          g.buildLoad2(g.primitives[tyInt], len, "aaaaaaaa"),
         )
       else:
         g.config.internalError(n.info, "Unhandled ref length: " & $typ.last())
@@ -6197,19 +6554,16 @@ proc genCallArgs(
       let pt = parTypes[args.len + extra]
       var v =
         if needTmp[i - 1]:
-          let
-            pty = g.llType(p.typ)
-            tmp = LLValue(
-              v: g.localAlloca(p.typ, g.nn("alias.tmp", n), init = true),
-              storage: OnStack,
-            )
+          let tmp = LLValue(
+            v: g.localAlloca(p.typ, g.nn("alias.tmp", n), init = true), storage: OnStack
+          )
 
           let bx = g.genAsgnNode(n[i], p.typ, tmp)
           g.genAssignment(tmp, bx, p.typ, {})
           if g.llPassAsPtr(param.sym, ftyp[0]):
             tmp.v
           else:
-            g.b.buildLoad2(pty, tmp.v)
+            g.buildLoad2(p.typ, tmp.v)
         else:
           g.genNode(p, not g.llPassAsPtr(param.sym, ftyp[0])).v
       # We need to use the type from the function, because with multimethods,
@@ -6295,7 +6649,7 @@ proc genCall(g: LLGen, le, n: PNode, load: bool, dest: LLValue): LLValue =
       if ftyp[0] == nil:
         g.voidTy
       else:
-        g.llType(ftyp[0])
+        g.llStorageType(ftyp[0])
     retArgs =
       if not cRet and g.isInvalidReturnType(ftyp[0]):
         if dest.v != nil and dest.lode != nil and
@@ -6367,20 +6721,25 @@ proc genCall(g: LLGen, le, n: PNode, load: bool, dest: LLValue): LLValue =
   if cRet and retty.getTypeKind() == llvm.IntegerTypeKind and
       retArgType.getTypeKind() == llvm.StructTypeKind:
     let v = g.localAlloca(retArgType, g.nn("call.res.cstruct", n))
-    discard g.b.buildStore(callres, v)
-    callres = g.b.buildLoad2(retArgType, v, g.nn("call.res.cstruct.load", n))
+    discard g.buildStore(callres, v)
+    callres = g.buildLoad2(retArgType, v, g.nn("call.res.cstruct.load", n))
     retty = retArgType
+
+  # Foreign procs return a bool as a byte; callers see an i1 value
+  if callres != nil and ftyp[0] != nil and isBoolValueType(ftyp[0]) and retty == g.int8Ty:
+    callres = g.toBoolVal(callres, ftyp[0])
+    retty = g.int1Ty
 
   if (retty.getTypeKind() != llvm.VoidTypeKind and not load):
     # if the originator of the call wants a pointer, we'll have
     # to create one for them - this is interesting for example
     # when a struct is returned "by value"
-    let v = g.localAlloca(retty, g.nn("call.res.ptr", n))
-    discard g.b.buildStore(callres, v)
+    let v = g.localAlloca(g.llStorageType(ftyp[0]), g.nn("call.res.ptr", n))
+    discard g.buildStore(ftyp[0], callres, v)
     LLValue(v: v)
   elif (retty.getTypeKind() == llvm.ArrayTypeKind):
-    let v = g.localAlloca(retty, g.nn("call.res.ptr", n))
-    discard g.b.buildStore(callres, v)
+    let v = g.localAlloca(g.llStorageType(ftyp[0]), g.nn("call.res.ptr", n))
+    discard g.buildStore(ftyp[0], callres, v)
     g.maybeLoadValue(retty, LLValue(v: v), load)
   elif retArgs.len > 0:
     if retArgs[0] == dest.v: # Consumed by RVO
@@ -6403,7 +6762,7 @@ proc genMagicCall(g: LLGen, n: PNode, load: bool, dest: LLValue): LLValue =
 proc genRefAssign(g: LLGen, dest: LLValue, src: llvm.ValueRef) =
   if (dest.storage == OnStack and g.config.selectedGC != gcGo) or
       not usesWriteBarrier(g.config):
-    discard g.b.buildStore(src, dest.v)
+    discard g.buildStore(src, dest.v)
   elif dest.storage == OnHeap:
     g.callAsgnRef(dest.v, src)
   else:
@@ -6438,23 +6797,26 @@ proc genAssignment(g: LLGen, dest, src: LLValue, typ: PType, flags: TAssignmentF
     return
   let
     typ = typ.skipTypes(abstractRange + tyUserTypeClasses + {tyStatic})
-    ty = g.llType(typ)
+    # The destination is storage: convert the source to the storage type
+    # here (i1 -> i8 only when the source is a computed bool value; an
+    # i8 loaded from another location passes through untouched)
+    ty = g.llStorageType(typ)
 
   case typ.kind
   of tyRef:
     g.genRefAssign(dest, src.v)
   of tySequence:
     if optSeqDestructors in g.config.globalOptions:
-      discard g.b.buildStore(src.v, dest.v)
+      discard g.buildStore(src.v, dest.v)
     elif (needToCopy notin flags and src.storage != OnStatic) or canMove(g, src.lode):
       g.genRefAssign(dest, src.v)
     else:
       let srctmp = g.localAlloca(g.ptrTy, g.nn("tmp", src.v))
-      discard g.b.buildStore(src.v, srctmp)
+      discard g.buildStore(src.v, srctmp)
       g.callAssign(typ, dest.v, srctmp, g.constInt1(false))
   of tyString:
     if optSeqDestructors in g.config.globalOptions:
-      discard g.b.buildStore(src.v, dest.v)
+      discard g.buildStore(src.v, dest.v)
     elif ({needToCopy, needToCopySinkParam} * flags == {} and src.storage != OnStatic) or
         canMove(g, src.lode):
       g.genRefAssign(dest, src.v)
@@ -6462,11 +6824,11 @@ proc genAssignment(g: LLGen, dest, src: LLValue, typ: PType, flags: TAssignmentF
       if (dest.storage == OnStack and g.config.selectedGC != gcGo) or
           not usesWriteBarrier(g.config):
         let srcc = g.callCompilerProc("copyString", [src.v])
-        discard g.b.buildStore(srcc, dest.v)
+        discard g.buildStore(srcc, dest.v)
       elif dest.storage == OnHeap:
-        let destl = g.b.buildLoad2(ty, dest.v)
+        let destl = g.buildLoad2(ty, dest.v)
         let srcc = g.callCompilerProc("copyStringRC1", [src.v])
-        discard g.b.buildStore(srcc, dest.v)
+        discard g.buildStore(srcc, dest.v)
         g.withNotNil(destl):
           discard g.callCompilerProc("nimGCunrefNoCycle", [destl], noInvoke = true)
       else:
@@ -6479,23 +6841,23 @@ proc genAssignment(g: LLGen, dest, src: LLValue, typ: PType, flags: TAssignmentF
       #      probably needs improvement
       if src.v.typeOfX.getTypeKind() == llvm.PointerTypeKind:
         let destp = g.buildClosurePrcGEP(dest.v)
-        discard g.b.buildStore(src.v, destp)
+        discard g.buildStore(src.v, destp)
         let deste = g.buildClosureEnvGEP(dest.v)
         g.genRefAssign(LLValue(v: deste, storage: dest.storage), g.nullPtr)
       else:
         let
           destp = g.buildClosurePrcGEP(dest.v)
           srcp = g.b.buildExtractValue(src, 0, g.nn("asgnr.p", src))
-        discard g.b.buildStore(srcp.v, destp)
+        discard g.buildStore(srcp.v, destp)
 
         let
           deste = g.buildClosureEnvGEP(dest.v)
           srce = g.b.buildExtractValue(src, 1, g.nn("asgnr.e", src))
         g.genRefAssign(LLValue(v: deste, storage: dest.storage), srce.v)
     else:
-      discard g.b.buildStore(g.b.buildBitCast(src.v, ty, g.nn("asgnr.xc")), dest.v)
+      discard g.buildStore(g.b.buildBitCast(src.v, ty, g.nn("asgnr.xc")), dest.v)
   of tyOpenArray:
-    discard g.b.buildStore(src.v, dest.v)
+    discard g.buildStore(src.v, dest.v)
   of tyTuple, tyArray:
     if typ.supportsCopyMem():
       g.callMemcpy(dest.v, src.v, g.constStoreSize(ty))
@@ -6510,7 +6872,7 @@ proc genAssignment(g: LLGen, dest, src: LLValue, typ: PType, flags: TAssignmentF
     let size = g.config.getSize(typ)
 
     if size <= 8:
-      discard g.b.buildStore(src.v, dest.v)
+      discard g.buildStore(src.v, dest.v)
     else:
       g.callMemcpy(dest.v, src.v, g.constStoreSize(ty))
   of tyPtr,
@@ -6524,8 +6886,8 @@ proc genAssignment(g: LLGen, dest, src: LLValue, typ: PType, flags: TAssignmentF
       tyVar,
       tyLent,
       tyNil:
-    let pc = g.preCast(g.isUnsigned(typ), src.v, typ, ty)
-    discard g.b.buildStore(pc, dest.v)
+    # Typed store converts value form to storage form (bool: i1 -> i8)
+    discard g.buildStore(typ, src.v, dest.v)
   else:
     g.config.internalError("genAssignment: " & $typ.kind)
 
@@ -6611,7 +6973,7 @@ proc genConstArray(g: LLGen, n: PNode): llvm.ValueRef =
   if typ.elemType.kind == tyEmpty or n.len == 0:
     ty.constNull()
   else:
-    let et = g.llType(typ.elemType)
+    let et = g.llStorageType(typ.elemType)
     var vals = newSeq[llvm.ValueRef](n.len)
     for i, s in n.sons:
       vals[i] = g.genConstInitializer(s, s.typ)
@@ -6627,7 +6989,7 @@ proc genConstSeq(g: LLGen, n: PNode, typ: PType): llvm.ValueRef =
     let
       ll = g.constNimInt(vals.len)
       cap = g.constNimInt(vals.len + g.strLitFlag)
-      et = g.llType(typ.elemType)
+      et = g.llStorageType(typ.elemType)
       s = constArray(et, vals)
     if optSeqDestructors in g.config.globalOptions:
       let
@@ -6657,7 +7019,7 @@ proc genConstObjConstrFields(
   of nkSym:
     let field = obj.sym
     if not field.typ.isEmptyType():
-      let idx = g.addField(mapper, g.llType(field.typ), field.typ)
+      let idx = g.addField(mapper, g.llStorageType(field.typ), field.typ)
       for i in 1 ..< val.len:
         if val[i].kind == nkExprColonExpr:
           assert val[i][0].kind == nkSym,
@@ -6670,7 +7032,7 @@ proc genConstObjConstrFields(
           return
       # not found, produce default value:
       # g.getDefaultValue(p, field.typ, info, result)
-      vals[idx] = g.lltype(field.typ).constNull()
+      vals[idx] = g.llStorageType(field.typ).constNull()
       return
   else:
     g.config.localError(val.info, "cannot create null element for: " & $obj)
@@ -6687,7 +7049,7 @@ proc genConstObjConstr(g: LLGen, n: PNode, orig, typ: PType): llvm.ValueRef =
 
   if base != nil:
     base = skipTypes(base, skipPtrs)
-    let idx = g.addField(mapper, g.llType(base), base)
+    let idx = g.addField(mapper, g.llStorageType(base), base)
     vals[idx] = g.genConstObjConstr(n, orig, base)
   elif typ.hasMTypeField():
     let idx = g.addField(mapper, g.ptrTy, int(g.ptrBits div 8), int(g.ptrBits div 8))
@@ -6713,7 +7075,7 @@ proc genConstTupleConstr(g: LLGen, n: PNode, typ: PType): llvm.ValueRef =
       continue
 
     let
-      idx = g.addField(mapper, g.llType(tf), tf)
+      idx = g.addField(mapper, g.llStorageType(tf), tf)
       nf = n[i]
     vals[idx] = g.genConstInitializer(
       if nf.kind == nkExprColonExpr:
@@ -6766,7 +7128,11 @@ proc genConstInitializer(g: LLGen, n: PNode, originalType: PType): llvm.ValueRef
     of tyObject:
       g.genConstObjConstr(n, typ, typ)
     else:
-      g.genNode(n, true).v
+      let v = g.genNode(n, true).v
+      if isBoolType(typ):
+        g.toBoolStorage(v, typ)
+      else:
+        v
 
 proc genFakeConstInitializer(g: LLGen, typ: PType, constr: PNode, v: LLValue)
 
@@ -6817,13 +7183,12 @@ proc genFakeConstInitializerFields(
       selectedBranch = caseObjDefaultBranch(n, branchOrd)
       branch = n[selectedBranch]
       tags = n[0].sym
-      tagTy = g.llType(tags.typ)
+      tagTy = g.llStorageType(tags.typ)
       tagElement = g.addField(mapper, tagTy, tags)
       tagGEP = g.b.buildStructGEP2(ty, v, cuint tagElement, g.nn("const.branch", v))
 
-    discard g.b.buildStore(
-      constInt(tagTy, branchOrd.toInt().culonglong, llvm.False), tagGEP.v
-    )
+    discard
+      g.buildStore(constInt(tagTy, branchOrd.toInt().culonglong, llvm.False), tagGEP.v)
 
     let
       maxAlign = foldl(1 ..< n.len, max(a, g.maxAlign(n[b].lastSon)), 1)
@@ -6850,8 +7215,7 @@ proc genFakeConstInitializerFields(
       if union:
         0
       else:
-        g.addField(mapper, g.llType(field.typ), field)
-
+        g.addField(mapper, g.llStorageType(field.typ), field)
     # TODO This will result in out-of-order execution of the init funcs - not
     #      ideal but...
     if constr != nil:
@@ -6887,7 +7251,7 @@ proc genFakeConstInitializer(g: LLGen, typ: PType, constr: PNode, v: LLValue) =
 
     if typ[0] != nil:
       let supTyp = typ[0].skipTypes(skipPtrs)
-      discard g.addField(mapper, g.llType(supTyp), supTyp)
+      discard g.addField(mapper, g.llStorageType(supTyp), supTyp)
       g.genFakeConstInitializer(supTyp, constr, v)
     elif typ.hasMTypeField: # Skip m_type in inheritable root object
       discard g.addField(mapper, g.ptrTy, int(g.ptrBits div 8), int(g.ptrBits div 8))
@@ -6923,7 +7287,7 @@ proc genConst(g: LLGen, n: PNode): LLValue =
   if sym.id in g.symbols:
     let
       name = g.llName(sym)
-      ty = g.llType(sym.typ)
+      ty = g.llStorageType(sym.typ)
     return g.refGlobal(g.symbols[sym.id], name, ty)
 
   if init.isDeepConstExprLL():
@@ -7128,12 +7492,12 @@ proc genAsgn(g: LLGen, n: PNode, fast: bool) =
     if g.f.inUncheckedAssignSection == 0:
       let
         objVal = g.genNode(obj, false)
-        discFieldTy = g.llType(field.typ)
+        discFieldTy = g.llStorageType(field.typ)
         unsigned = g.isUnsigned(field.typ)
         tagPath = g.fieldIndex(objTyp, field)
         tagAddr = g.toGEP(objVal.v, tagPath, g.nn("asgn.disc.addr"))
         oldDiscInt = g.buildTruncOrExt(
-          g.b.buildLoad2(discFieldTy, tagAddr, g.nn("asgn.disc.old.val", objVal)),
+          g.buildLoad2(discFieldTy, tagAddr, g.nn("asgn.disc.old.val", objVal)),
           g.primitives[tyInt],
           unsigned,
         )
@@ -7151,7 +7515,7 @@ proc genAsgn(g: LLGen, n: PNode, fast: bool) =
       discard
         g.callCompilerProc("FieldDiscriminantCheck", [oldDiscInt, newDiscInt, dt, lit])
       message(g.config, n.info, warnCaseTransition)
-      discard g.b.buildStore(newDiscVal, tagAddr)
+      discard g.buildStore(field.typ, newDiscVal, tagAddr)
     else:
       # Perform the actual assignment
       let
@@ -7212,7 +7576,7 @@ proc genMagicSlice(g: LLGen, n: PNode, load: bool, formalTyp: PType): LLValue =
       first =
         constInt(bx.typeOfX(), g.config.firstOrd(typ).toInt64.culonglong, llvm.True)
       idx = g.b.buildSub(bx, first, g.nn("slice.subb", bx))
-      ty = g.llType(typ.elemType)
+      ty = g.llStorageType(typ.elemType)
     if optBoundsCheck in g.f.options:
       let last =
         constInt(bx.typeOfX(), g.config.lastOrd(typ).toInt64.culonglong, llvm.True)
@@ -7222,12 +7586,12 @@ proc genMagicSlice(g: LLGen, n: PNode, load: bool, formalTyp: PType): LLValue =
   of tyOpenArray, tyVarargs:
     let
       ax = g.buildLoadVar(n[1].typ, g.genNode(n[1], false).v)
-      ty = g.llType(typ.elemType)
+      ty = g.llStorageType(typ.elemType)
     if optBoundsCheck in g.f.options:
-      let tot = g.b.buildLoad2(g.intTy, g.buildOpenArrayLenGEP(ax))
+      let tot = g.buildLoad2(g.intTy, g.buildOpenArrayLenGEP(ax))
       g.genBoundsCheck(ax, tot, bx, cx)
 
-    v = g.b.buildLoad2(g.ptrTy, g.buildOpenArrayDataGEP(ax))
+    v = g.buildLoad2(g.ptrTy, g.buildOpenArrayDataGEP(ax))
     v = g.b.buildInboundsGEP2(ty, v, [bx], g.nn("oa", n))
   of tyCString:
     let ax = g.genNode(n[1], true)
@@ -7266,8 +7630,8 @@ proc genMagicSlice(g: LLGen, n: PNode, load: bool, formalTyp: PType): LLValue =
   len = g.b.buildAdd(len, constInt(len.typeOfX(), 1, llvm.False), g.nn("slice.add", n))
 
   let tmp = g.localAlloca(g.llOpenArrayType(), g.nn("slice", n))
-  discard g.b.buildStore(v, g.buildOpenArrayDataGEP(tmp))
-  discard g.b.buildStore(len, g.buildOpenArrayLenGEP(tmp))
+  discard g.buildStore(v, g.buildOpenArrayDataGEP(tmp))
+  discard g.buildStore(len, g.buildOpenArrayLenGEP(tmp))
 
   LLValue(v: g.maybeLoadValue(g.llOpenArrayType(), tmp, load), lode: n[1])
 
@@ -7306,7 +7670,7 @@ proc genMagicOf(g: LLGen, n: PNode): LLValue =
       if nilCheck == nil:
         g.callIsObj(ax, destTyp)
       else:
-        g.withNotNilOrNull(nilCheck, g.primitives[tyBool]):
+        g.withNotNilOrNull(nilCheck, g.int1Ty):
           g.callIsObj(ax, destTyp)
 
   LLValue(v: v)
@@ -7329,15 +7693,15 @@ proc genMagicIncDec(g: LLGen, n: PNode, op: Opcode) =
     t = n[1].typ.skipTypes(
       {tyGenericInst, tyAlias, tySink, tyVar, tyLent, tyRange, tyDistinct}
     )
-    a = g.b.buildLoad2(g.llType(t), ax)
+    a = g.buildLoad2(t, ax)
     b = g.buildTruncOrExt(bx, a.typeOfX(), n[2].typ)
 
   if optOverflowCheck notin g.f.options or t.kind in {tyUInt .. tyUInt64}:
     let nv = g.b.buildBinOp(op, a, b, g.nn("inc.nv", n))
-    discard g.b.buildStore(nv, ax)
+    discard g.buildStore(nv, ax)
   else:
     let nv = g.callBinOpWithOver(a, b, op, n[1].typ)
-    discard g.b.buildStore(nv, ax)
+    discard g.buildStore(nv, ax)
 
 proc genMagicOrd(g: LLGen, n: PNode): LLValue =
   var ax = g.genNode(n[1], true).v
@@ -7375,7 +7739,7 @@ proc rawGenNew(g: LLGen, dest: LLValue, sizeExpr: llvm.ValueRef, typ: PType) =
           discard g.callCompilerProc("nimGCunrefRC1", [destl.v], noInvoke = true)
         else:
           discard g.callCompilerProc("nimGCunrefNoCycle", [destl.v], noInvoke = true)
-        discard g.b.buildStore(constNull(g.llType(refType)), dest.v)
+        discard g.buildStore(constNull(g.llType(refType)), dest.v)
 
       if g.config.selectedGC == gcGo:
         # newObjRC1() would clash with unsureAsgnRef() - which is used by gcGo to
@@ -7385,12 +7749,12 @@ proc rawGenNew(g: LLGen, dest: LLValue, sizeExpr: llvm.ValueRef, typ: PType) =
       else:
         # use newObjRC1 as an optimization
         let src = g.callCompilerProc("newObjRC1", [ti, sizeExpr])
-        discard g.b.buildStore(src, dest.v)
+        discard g.buildStore(src, dest.v)
     else:
       let src = g.callCompilerProc("newObj", [ti, sizeExpr])
       g.genRefAssign(dest, src)
 
-  g.genObjectInit(bt, g.b.buildLoad2(g.ptrTy, dest.v)) # lbt.pointerType
+  g.genObjectInit(bt, g.buildLoad2(g.ptrTy, dest.v)) # lbt.pointerType
 
 proc genMagicNew(g: LLGen, n: PNode) =
   let
@@ -7434,7 +7798,7 @@ proc genMagicNewFinalize(g: LLGen, n: PNode) =
 
   let src = g.callCompilerProc("newObj", [ti, sizeOfExpr])
   g.genRefAssign(dest, src)
-  g.genObjectInit(bt, g.b.buildLoad2(g.llType(refType), dest.v))
+  g.genObjectInit(bt, g.buildLoad2(g.llType(refType), dest.v))
 
 proc genNewSeqAux(g: LLGen, dest: LLValue, destTyp: PType, len: llvm.ValueRef) =
   let
@@ -7449,7 +7813,7 @@ proc genNewSeqAux(g: LLGen, dest: LLValue, destTyp: PType, len: llvm.ValueRef) =
         discard g.callCompilerProc("nimGCunrefRC1", [destl.v], noInvoke = true)
       else:
         discard g.callCompilerProc("nimGCunrefNoCycle", [destl.v], noInvoke = true)
-      discard g.b.buildStore(constNull(g.llType(destTyp)), dest.v)
+      discard g.buildStore(constNull(g.llType(destTyp)), dest.v)
 
     if not len.isZero():
       if g.config.selectedGC == gcGo:
@@ -7458,7 +7822,7 @@ proc genNewSeqAux(g: LLGen, dest: LLValue, destTyp: PType, len: llvm.ValueRef) =
         g.callUnsureAsgnRef(dest.v, src)
       else:
         let src = g.callCompilerProc("newSeqRC1", args)
-        discard g.b.buildStore(src, dest.v)
+        discard g.buildStore(src, dest.v)
   else:
     assert optSeqDestructors notin g.config.globalOptions
     let src =
@@ -7499,7 +7863,7 @@ proc genMagicNewSeqOfCap(g: LLGen, n: PNode): LLValue =
       if optSeqDestructors in g.config.globalOptions:
         let
           tmp = g.localAlloca(seqtype, g.nn("nsoc", n))
-          elemTy = g.llType(seqtype.elemType)
+          elemTy = g.llStorageType(seqtype.elemType)
           dl = g.m.getModuleDataLayout()
           ty = g.llType(seqtype)
 
@@ -7511,11 +7875,11 @@ proc genMagicNewSeqOfCap(g: LLGen, n: PNode): LLValue =
               g.constNimInt(g.getBestAlign(seqtype.elemType, elemTy)),
             ],
           )
-        discard g.b.buildStore(g.constNimInt(0), tmp) # length
-        discard g.b.buildStore(
+        discard g.buildStore(g.constNimInt(0), tmp) # length
+        discard g.buildStore(
           s, g.b.buildInboundsGEP2(ty, tmp, [g.gep0, g.gep1], g.nn("payload", n))
         )
-        g.b.buildLoad2(ty, tmp)
+        g.buildLoad2(ty, tmp)
       else:
         let ti = g.genTypeInfoV1(seqtype)
         g.callCompilerProc("nimNewSeqOfCap", [ti, ax])
@@ -7524,7 +7888,7 @@ proc genMagicNewSeqOfCap(g: LLGen, n: PNode): LLValue =
 
 proc genMagicLengthOpenArray(g: LLGen, n: PNode): LLValue =
   let ax = g.buildLoadVar(n[1].typ, g.genNode(n[1], false).v)
-  LLValue(v: g.b.buildLoad2(g.intTy, g.buildOpenArrayLenGEP(ax)))
+  LLValue(v: g.buildLoad2(g.intTy, g.buildOpenArrayLenGEP(ax)))
 
 proc genMagicLengthStr(g: LLGen, n: PNode): LLValue =
   let
@@ -7593,15 +7957,15 @@ proc genMagicIncl(g: LLGen, n: PNode) =
   if size <= 8:
     let
       mask = g.buildSetMask(ty, g.setElemIndex(typ, bx), size)
-      a = g.b.buildLoad2(ty, ax)
+      a = g.buildLoad2(ty, ax)
       res = g.b.buildOr(a, mask, g.nn("masked", a))
-    discard g.b.buildStore(res, ax)
+    discard g.buildStore(res, ax)
   else:
     let
       (gep, mask) = g.buildSetGEPMask(ty, ax, g.setElemIndex(typ, bx))
-      a = g.b.buildLoad2(ty.getElementType(), gep)
+      a = g.buildLoad2(ty.getElementType(), gep)
       res = g.b.buildOr(a, mask, g.nn("masked", a))
-    discard g.b.buildStore(res, gep)
+    discard g.buildStore(res, gep)
 
 proc genMagicExcl(g: LLGen, n: PNode) =
   let
@@ -7614,15 +7978,15 @@ proc genMagicExcl(g: LLGen, n: PNode) =
   if size <= 8:
     let
       mask = g.buildSetMask(ty, g.setElemIndex(typ, bx), size)
-      a = g.b.buildLoad2(ty, ax)
+      a = g.buildLoad2(ty, ax)
       res = g.b.buildAnd(a, g.buildBitnot(mask), g.nn("masked", a))
-    discard g.b.buildStore(res, ax)
+    discard g.buildStore(res, ax)
   else:
     let
       (gep, mask) = g.buildSetGEPMask(ty, ax, g.setElemIndex(typ, bx))
-      a = g.b.buildLoad2(ty.getElementType(), gep)
+      a = g.buildLoad2(ty.getElementType(), gep)
       res = g.b.buildAnd(a, g.buildBitnot(mask), g.nn("masked", a))
-    discard g.b.buildStore(res, gep)
+    discard g.buildStore(res, gep)
 
 proc genMagicCard(g: LLGen, n: PNode): LLValue =
   let
@@ -7643,17 +8007,17 @@ proc genMagicCard(g: LLGen, n: PNode): LLValue =
       tot = g.localAlloca(n.typ, g.nn("card.tot", n), init = true)
     g.withLoop(size, "card"):
       let
-        ai = g.b.buildLoad2(
+        ai = g.buildLoad2(
           ty.getElementType(),
           g.b.buildInboundsGEP2(ty.getElementType(), ax, [i], g.nn("card.i", i)),
         )
         a = g.callCtpop(ai, 1)
-        b = g.b.buildLoad2(cardTy, tot)
+        b = g.buildLoad2(cardTy, tot)
         c =
           g.b.buildAdd(g.buildTruncOrExt(a, b.typeOfX(), true), b, g.nn("card.add", n))
-      discard g.b.buildStore(c, tot)
+      discard g.buildStore(c, tot)
 
-    LLValue(v: g.b.buildLoad2(cardTy, tot))
+    LLValue(v: g.buildLoad2(cardTy, tot))
 
 proc genMagicChr(g: LLGen, n: PNode): LLValue =
   let ax = g.genNode(n[1], true).v
@@ -7677,40 +8041,40 @@ proc genMagicGCunref(g: LLGen, n: PNode) =
   g.withNotNil(ax):
     discard g.callCompilerProc("nimGCunref", [ax])
 
-proc genMagicBinOp(g: LLGen, n: PNode, op: Opcode): LLValue =
-  var
-    ax = g.genNode(n[1], true).v
-    bx = g.genNode(n[2], true).v
-
+proc normaliseBinOpOperands(g: LLGen, n: PNode, ax, bx: var llvm.ValueRef) =
+  # Bool operands arrive in storage form (i8) or value form (i1);
+  # normalise to i1 before the arithmetic. Then widen the narrower
+  # operand to match the wider one. This seems to happen with unsigned
+  # ints for example, see https://github.com/nim-lang/Nim/issues/4176
+  if isBoolType(n.typ):
+    ax = g.toBoolVal(ax, n.typ)
+    bx = g.toBoolVal(bx, n.typ)
   if ax.typeOfX().getTypeKind() == llvm.IntegerTypeKind and
       bx.typeOfX().getTypeKind() == llvm.IntegerTypeKind and
       ax.typeOfX().getIntTypeWidth() != bx.typeOfX().getIntTypeWidth():
-    # This seems to happen with unsigned ints for example, see
-    # https://github.com/nim-lang/Nim/issues/4176
-
     if ax.typeOfX().getIntTypeWidth() > bx.typeOfX().getIntTypeWidth():
       bx = g.buildTruncOrExt(bx, ax.typeOfX(), g.isUnsigned(n[2].typ))
     else:
       ax = g.buildTruncOrExt(ax, bx.typeOfX(), g.isUnsigned(n[1].typ))
 
+proc genMagicBinOp(g: LLGen, n: PNode, op: Opcode): LLValue =
+  var
+    ax = g.genNode(n[1], true).v
+    bx = g.genNode(n[2], true).v
+
+  g.normaliseBinOpOperands(n, ax, bx)
+
   let bo = g.b.buildBinOp(op, ax, bx, g.nn("binop." & $op, n))
-  LLValue(v: g.b.buildTrunc(bo, g.llType(n.typ), g.nn("binop.trunc", n)))
+  # Operands were widened to a common width, which normally is the
+  # result width; truncate only if the result type is narrower.
+  LLValue(v: g.buildTruncOrExt(bo, g.llType(n.typ), n.typ))
 
 proc genMagicBinOpMask(g: LLGen, n: PNode, op: Opcode): LLValue =
   var
     ax = g.genNode(n[1], true).v
     bx = g.genNode(n[2], true).v
 
-  if ax.typeOfX().getTypeKind() == llvm.IntegerTypeKind and
-      bx.typeOfX().getTypeKind() == llvm.IntegerTypeKind and
-      ax.typeOfX().getIntTypeWidth() != bx.typeOfX().getIntTypeWidth():
-    # This seems to happen with unsigned ints for example, see
-    # https://github.com/nim-lang/Nim/issues/4176
-
-    if ax.typeOfX().getIntTypeWidth() > bx.typeOfX().getIntTypeWidth():
-      bx = g.buildTruncOrExt(bx, ax.typeOfX(), g.isUnsigned(n[2].typ))
-    else:
-      ax = g.buildTruncOrExt(ax, bx.typeOfX(), g.isUnsigned(n[1].typ))
+  g.normaliseBinOpOperands(n, ax, bx)
 
   let
     mask = n.typ.size * 8 - 1
@@ -7721,7 +8085,9 @@ proc genMagicBinOpMask(g: LLGen, n: PNode, op: Opcode): LLValue =
       g.nn("binop.mask", n),
     )
     bo = g.b.buildBinOp(op, ax, bm, g.nn("binop." & $op, n))
-  LLValue(v: g.b.buildTrunc(bo, g.llType(n.typ), g.nn("binop.trunc", n)))
+  # Shifts: the shift amount is usually wider (int) than the
+  # result type, so this truncates bo back to llType(n.typ).
+  LLValue(v: g.buildTruncOrExt(bo, g.llType(n.typ), n.typ))
 
 proc genMagicBinOpOverflow(g: LLGen, n: PNode, op: Opcode): LLValue =
   if optOverflowCheck notin g.f.options:
@@ -7731,18 +8097,10 @@ proc genMagicBinOpOverflow(g: LLGen, n: PNode, op: Opcode): LLValue =
     ax = g.genNode(n[1], true).v
     bx = g.genNode(n[2], true).v
 
-  if ax.typeOfX().getTypeKind() == llvm.IntegerTypeKind and
-      bx.typeOfX().getTypeKind() == llvm.IntegerTypeKind and
-      ax.typeOfX().getIntTypeWidth() != bx.typeOfX().getIntTypeWidth():
-    # This seems to happen with unsigned ints for example, see
-    # https://github.com/nim-lang/Nim/issues/4176
-    if ax.typeOfX().getIntTypeWidth() > bx.typeOfX().getIntTypeWidth():
-      bx = g.buildTruncOrExt(bx, ax.typeOfX(), g.isUnsigned(n[2].typ))
-    else:
-      ax = g.buildTruncOrExt(ax, bx.typeOfX(), g.isUnsigned(n[1].typ))
+  g.normaliseBinOpOperands(n, ax, bx)
 
   let bo = g.callBinOpWithOver(ax, bx, op, n.typ)
-  LLValue(v: g.b.buildTrunc(bo, g.llType(n.typ), g.nn("binop.over.trunc", n)))
+  LLValue(v: g.buildTruncOrExt(bo, g.llType(n.typ), n.typ))
 
 proc genMagicBinOpF(g: LLGen, n: PNode, op: Opcode, unsigned = false): LLValue =
   let
@@ -7792,13 +8150,11 @@ proc genMagicCmpI(g: LLGen, n: PNode, op: IntPredicate): LLValue =
 
   # unsigned doesn't matter here - we've already normalized ints
   LLValue(
-    v: g.buildI8(
-      g.b.buildICmp(
-        op,
-        g.preCast(false, ax, n[1].typ),
-        g.preCast(false, bx, n[1].typ),
-        g.nn("icmp." & $op, n),
-      )
+    v: g.b.buildICmp(
+      op,
+      g.preCast(false, ax, n[1].typ),
+      g.preCast(false, bx, n[2].typ),
+      g.nn("icmp." & $op, n),
     )
   )
 
@@ -7807,7 +8163,7 @@ proc genMagicCmpF(g: LLGen, n: PNode, op: RealPredicate): LLValue =
     ax = g.genNode(n[1], true).v
     bx = g.genNode(n[2], true).v
 
-  LLValue(v: g.buildI8(g.b.buildFCmp(op, ax, bx, g.nn($op, n))))
+  LLValue(v: g.b.buildFCmp(op, ax, bx, g.nn($op, n)))
 
 proc genMagicEqCString(g: LLGen, n: PNode, load: bool, dest: LLValue): LLValue =
   g.genCallMagic(n, load, dest) # Implemented in std lib
@@ -7825,14 +8181,14 @@ proc genMagicEqProc(g: LLGen, n: PNode): LLValue =
 
       let x0 = g.b.buildICmp(
         llvm.IntEQ,
-        g.b.buildLoad2(g.ptrTy, a0),
-        g.b.buildLoad2(g.ptrTy, b0),
+        g.buildLoad2(g.ptrTy, a0),
+        g.buildLoad2(g.ptrTy, b0),
         g.nn("eq.prc.0", n),
       )
       let x1 = g.b.buildICmp(
         llvm.IntEQ,
-        g.b.buildLoad2(g.ptrTy, a1),
-        g.b.buildLoad2(g.ptrTy, b1),
+        g.buildLoad2(g.ptrTy, a1),
+        g.buildLoad2(g.ptrTy, b1),
         g.nn("eq.prc.1", n),
       )
 
@@ -7843,7 +8199,7 @@ proc genMagicEqProc(g: LLGen, n: PNode): LLValue =
         bx = g.genNode(n[2], true).v
 
       g.b.buildICmp(llvm.IntEQ, ax, bx, g.nn("eq.prc", n))
-  LLValue(v: g.buildI8(v))
+  LLValue(v: v)
 
 proc genMagicUnaryMinus(g: LLGen, n: PNode): LLValue =
   let
@@ -7938,7 +8294,10 @@ proc genMagicEnumToStr(g: LLGen, n: PNode): LLValue =
 
 proc genMagicAndOr(g: LLGen, n: PNode): LLValue =
   let ax = g.genNode(n[1], true).v
-  let a = g.buildI1(ax)
+
+  # Narrow the left operand once, before branching, while still in `pre`;
+  # the same i1 feeds both the branch and the PHI.
+  let axv = g.toBoolVal(ax, n.typ)
 
   let
     pre = g.b.getInsertBlock()
@@ -7946,21 +8305,23 @@ proc genMagicAndOr(g: LLGen, n: PNode): LLValue =
     aoend = g.b.appendBasicBlockInContext(g.lc, g.nn("andor.end", n))
 
   if n[0].sym.magic == mAnd:
-    discard g.b.buildCondBr(a, aonext, aoend)
+    discard g.b.buildCondBr(axv, aonext, aoend)
   else:
-    discard g.b.buildCondBr(a, aoend, aonext)
+    discard g.b.buildCondBr(axv, aoend, aonext)
 
   g.b.positionBuilderAtEnd(aonext)
 
   let bx = g.genNode(n[2], true).v
+  # Narrow the right operand here, in `bend`, the block that feeds the PHI
+  let bxv = g.toBoolVal(bx, n.typ)
   let bend = g.b.getInsertBlock()
   discard g.b.buildBr(aoend)
 
   g.b.positionAndMoveToEnd(aoend)
 
-  let phi = g.b.buildPHI(ax.typeOfX(), g.nn("and.res", n))
+  let phi = g.b.buildPHI(g.int1Ty, g.nn("and.res", n))
 
-  phi.addIncoming([ax, bx], [pre, bend])
+  phi.addIncoming([axv, bxv], [pre, bend])
 
   LLValue(v: phi)
 
@@ -7977,7 +8338,7 @@ proc genMagicLeStr(g: LLGen, n: PNode): LLValue =
     bx = g.genNode(n[2], true).v
     cmp = g.callCompilerProc("cmpStrings", [ax, bx])
 
-  LLValue(v: g.buildI8(g.b.buildICmp(llvm.IntSLE, cmp, g.ni0, g.nn("le.str", n))))
+  LLValue(v: g.b.buildICmp(llvm.IntSLE, cmp, g.ni0, g.nn("le.str", n)))
 
 proc genMagicLtStr(g: LLGen, n: PNode): LLValue =
   let
@@ -7985,7 +8346,7 @@ proc genMagicLtStr(g: LLGen, n: PNode): LLValue =
     bx = g.genNode(n[2], true).v
     cmp = g.callCompilerProc("cmpStrings", [ax, bx])
 
-  LLValue(v: g.buildI8(g.b.buildICmp(llvm.IntSLT, cmp, g.ni0, g.nn("lt.str", n))))
+  LLValue(v: g.b.buildICmp(llvm.IntSLT, cmp, g.ni0, g.nn("lt.str", n)))
 
 proc genMagicSetCmp(g: LLGen, strict: bool, n: PNode): LLValue =
   let
@@ -8005,14 +8366,14 @@ proc genMagicSetCmp(g: LLGen, strict: bool, n: PNode): LLValue =
           g.b.buildAnd(le, ne, g.nn("setcmp.res", n))
         else:
           le
-    LLValue(v: g.buildI8(v))
+    LLValue(v: v)
   else:
-    let o = g.localAlloca(g.primitives[tyBool], g.nn("setcmp.o", n))
-    discard g.b.buildStore(g.nb[true], o)
+    let o = g.localAlloca(g.int1Ty, g.nn("setcmp.o", n))
+    discard g.buildStore(g.constInt1(true), o)
 
     # loop! init idx
     let i = g.localAlloca(g.primitives[tyInt], g.nn("set.i", n))
-    discard g.b.buildStore(g.ni0, i)
+    discard g.buildStore(g.ni0, i)
 
     let
       rcmp = g.b.appendBasicBlockInContext(g.lc, g.nn("setcmp.cmp", n))
@@ -8026,7 +8387,7 @@ proc genMagicSetCmp(g: LLGen, strict: bool, n: PNode): LLValue =
 
     # check idx
     g.b.positionBuilderAtEnd(rcmp)
-    let il = g.b.buildLoad2(i.getAllocatedType(), i)
+    let il = g.buildLoad2(i.getAllocatedType(), i)
     let cond =
       g.b.buildICmp(llvm.IntSLT, il, g.constNimInt(size.int), g.nn("setcmp.isdone", n))
     discard g.b.buildCondBr(cond, rloop, rdone)
@@ -8036,8 +8397,8 @@ proc genMagicSetCmp(g: LLGen, strict: bool, n: PNode): LLValue =
 
     let
       ty = g.primitives[tyUInt8]
-      al = g.b.buildLoad2(ty, g.b.buildInboundsGEP2(ty, ax, [il], g.nn("setcmp.al", n)))
-      bl = g.b.buildLoad2(ty, g.b.buildInboundsGEP2(ty, bx, [il], g.nn("setcmp.bl", n)))
+      al = g.buildLoad2(ty, g.b.buildInboundsGEP2(ty, ax, [il], g.nn("setcmp.al", n)))
+      bl = g.buildLoad2(ty, g.b.buildInboundsGEP2(ty, bx, [il], g.nn("setcmp.bl", n)))
       b = g.buildBitnot(bl)
 
     var cont: llvm.ValueRef
@@ -8057,18 +8418,18 @@ proc genMagicSetCmp(g: LLGen, strict: bool, n: PNode): LLValue =
     # inc idx
     let next =
       g.b.buildAdd(il, constInt(il.typeOfX(), 1, llvm.False), g.nn("setcmp.inc", n))
-    discard g.b.buildStore(next, i)
+    discard g.buildStore(next, i)
     # back to comparison
     discard g.b.buildBr(rcmp)
 
     g.b.positionBuilderAtEnd(rfalse)
-    discard g.b.buildStore(g.nb[false], o)
+    discard g.buildStore(g.constInt1(false), o)
     discard g.b.buildBr(rdone)
 
     # continue at the end
     g.b.positionBuilderAtEnd(rdone)
 
-    LLValue(v: g.buildLoadValue(o.getAllocatedType(), o))
+    LLValue(v: g.buildLoad2(g.int1Ty, o))
 
 proc genMagicEqSet(g: LLGen, n: PNode): LLValue =
   let
@@ -8078,11 +8439,11 @@ proc genMagicEqSet(g: LLGen, n: PNode): LLValue =
     size = g.config.getSize(typ)
 
   if size <= 8:
-    LLValue(v: g.buildI8(g.b.buildICmp(llvm.IntEQ, ax, bx, g.nn("seteq.eq", n))))
+    LLValue(v: g.b.buildICmp(llvm.IntEQ, ax, bx, g.nn("seteq.eq", n)))
   else:
     # loop! init idx
     let i = g.localAlloca(g.primitives[tyInt], g.nn("seteq.i", n))
-    discard g.b.buildStore(g.ni0, i)
+    discard g.buildStore(g.ni0, i)
 
     let
       rcmp = g.b.appendBasicBlockInContext(g.lc, g.nn("seteq.cmp", n))
@@ -8096,7 +8457,7 @@ proc genMagicEqSet(g: LLGen, n: PNode): LLValue =
 
     # check idx
     g.b.positionBuilderAtEnd(rcmp)
-    let il = g.b.buildLoad2(i.getAllocatedType(), i)
+    let il = g.buildLoad2(i.getAllocatedType(), i)
     let cond =
       g.b.buildICmp(llvm.IntSLT, il, g.constNimInt(size.int), g.nn("seteq.cond", n))
     discard g.b.buildCondBr(cond, rloop, rdone)
@@ -8106,8 +8467,8 @@ proc genMagicEqSet(g: LLGen, n: PNode): LLValue =
 
     let
       ty = g.primitives[tyUInt8]
-      a = g.b.buildLoad2(ty, g.b.buildInboundsGEP2(ty, ax, [il], g.nn("seteq.a", n)))
-      b = g.b.buildLoad2(ty, g.b.buildInboundsGEP2(ty, bx, [il], g.nn("seteq.b", n)))
+      a = g.buildLoad2(ty, g.b.buildInboundsGEP2(ty, ax, [il], g.nn("seteq.a", n)))
+      b = g.buildLoad2(ty, g.b.buildInboundsGEP2(ty, bx, [il], g.nn("seteq.b", n)))
       cmp = g.b.buildICmp(llvm.IntEQ, a, b, g.nn("seteq.cmp", n))
     discard g.b.buildCondBr(cmp, rinc, rne)
     g.b.positionBuilderAtEnd(rne)
@@ -8118,15 +8479,15 @@ proc genMagicEqSet(g: LLGen, n: PNode): LLValue =
     g.b.positionBuilderAtEnd(rinc)
     let next =
       g.b.buildAdd(il, constInt(il.typeOfX(), 1, llvm.False), g.nn("set.inc", n))
-    discard g.b.buildStore(next, i)
+    discard g.buildStore(next, i)
     # back to comparison
     discard g.b.buildBr(rcmp)
 
     # continue at the end
     g.b.positionBuilderAtEnd(rdone)
 
-    let phi = g.b.buildPHI(g.primitives[tyBool], g.nn("set.eq", n))
-    phi.addIncoming([g.nb[false], g.nb[true]], [rne, rcmp])
+    let phi = g.b.buildPHI(g.int1Ty, g.nn("set.eq", n))
+    phi.addIncoming([g.constInt1(false), g.constInt1(true)], [rne, rcmp])
     LLValue(v: phi)
 
 proc genMagicSetBinOp(g: LLGen, op: llvm.Opcode, invert: bool, n: PNode): LLValue =
@@ -8151,7 +8512,7 @@ proc genMagicSetBinOp(g: LLGen, op: llvm.Opcode, invert: bool, n: PNode): LLValu
 
     # loop! init idx
     let i = g.localAlloca(g.primitives[tyInt], g.nn("setbo.i", n))
-    discard g.b.buildStore(g.ni0, i)
+    discard g.buildStore(g.ni0, i)
 
     let
       rcmp = g.b.appendBasicBlockInContext(g.lc, g.nn("setbo.cmp", n))
@@ -8163,7 +8524,7 @@ proc genMagicSetBinOp(g: LLGen, op: llvm.Opcode, invert: bool, n: PNode): LLValu
 
     # check idx
     g.b.positionBuilderAtEnd(rcmp)
-    let il = g.b.buildLoad2(i.getAllocatedType(), i)
+    let il = g.buildLoad2(i.getAllocatedType(), i)
     let cond =
       g.b.buildICmp(llvm.IntSLT, il, g.constNimInt(size.int), g.nn("setbo.cond", n))
     discard g.b.buildCondBr(cond, rloop, rdone)
@@ -8173,8 +8534,8 @@ proc genMagicSetBinOp(g: LLGen, op: llvm.Opcode, invert: bool, n: PNode): LLValu
 
     let
       ty = g.primitives[tyUInt8]
-      a = g.b.buildLoad2(ty, g.b.buildInboundsGEP2(ty, ax, [il], g.nn("setbo.al", n)))
-      b = g.b.buildLoad2(ty, g.b.buildInboundsGEP2(ty, bx, [il], g.nn("setbo.bl", n)))
+      a = g.buildLoad2(ty, g.b.buildInboundsGEP2(ty, ax, [il], g.nn("setbo.al", n)))
+      b = g.buildLoad2(ty, g.b.buildInboundsGEP2(ty, bx, [il], g.nn("setbo.bl", n)))
       s =
         if invert:
           g.buildBitnot(b)
@@ -8185,12 +8546,12 @@ proc genMagicSetBinOp(g: LLGen, op: llvm.Opcode, invert: bool, n: PNode): LLValu
         tmp.getAllocatedType(), tmp, [g.gep0, il], g.nn("setbo.p", n)
       )
 
-    discard g.b.buildStore(o, p)
+    discard g.buildStore(o, p)
 
     # inc idx
     let next =
       g.b.buildAdd(il, constInt(il.typeOfX(), 1, llvm.False), g.nn("setbo.next", n))
-    discard g.b.buildStore(next, i)
+    discard g.buildStore(next, i)
     # back to comparison
     discard g.b.buildBr(rcmp)
 
@@ -8226,7 +8587,7 @@ proc genMagicConStrStr(g: LLGen, n: PNode): LLValue =
     arg =
       if optSeqDestructors in g.config.globalOptions:
         let tmp = g.localAlloca(tgt.typeOfX(), g.nn("tmp", n))
-        discard g.b.buildStore(tgt, tmp)
+        discard g.buildStore(tgt, tmp)
         tmp
       else:
         tgt
@@ -8244,7 +8605,7 @@ proc genMagicConStrStr(g: LLGen, n: PNode): LLValue =
 
   let res =
     if optSeqDestructors in g.config.globalOptions:
-      g.b.buildLoad2(tgt.typeOfX(), arg)
+      g.buildLoad2(tgt.typeOfX(), arg)
     else:
       arg
 
@@ -8270,7 +8631,7 @@ proc genMagicAppendStrCh(g: LLGen, n: PNode) =
 proc genMagicAppendStrStr(g: LLGen, n: PNode) =
   let
     tgtp = g.genNode(n[1], false)
-    tgt = g.b.buildLoad2(g.llType(n[1].typ), tgtp.v)
+    tgt = g.buildLoad2(g.llType(n[1].typ), tgtp.v)
 
   # First, find out total length of the new strings
   var tgtlen = g.ni0
@@ -8328,16 +8689,16 @@ proc genMagicAppendSeqElem(g: LLGen, n: PNode) =
     # Evaluate n[2] before calling incrSeqV3 as it will reset the length of the
     # old instance when it grows!
     bx = g.genNode(n[2], g.loadAssignment(seqTyp.elemType))
-    a = g.b.buildLoad2(ty, ax.v)
+    a = g.buildLoad2(ty, ax.v)
     newseq = g.callCompilerProc("incrSeqV3", [a, g.genTypeInfoV1(seqTyp)])
     tgt = LLValue(v: newseq, storage: OnHeap)
     lenp = g.buildNimSeqLenGEP(tgt.v) # guaranteed not nil!
-    len = g.b.buildLoad2(g.primitives[tyInt], lenp)
+    len = g.buildLoad2(g.primitives[tyInt], lenp)
 
   g.genRefAssign(ax, tgt.v)
 
   let newlen = g.b.buildAdd(len, g.constNimInt(1), g.nn("seq.add.newlen", n))
-  discard g.b.buildStore(newlen, lenp)
+  discard g.buildStore(newlen, lenp)
 
   g.genAssignment(
     g.buildNimSeqDataGEP(seqTy, tgt, len), bx, seqTyp.elemType, {needToCopy}
@@ -8367,10 +8728,16 @@ proc genMagicInSet(g: LLGen, n: PNode): LLValue =
         n[2][0]
       else:
         n[2]
-    let sx = g.genNode(s, true).v
+    # A bool test value may arrive in storage form (i8); normalise to
+    # i1 so the comparisons below don't truncate a nonzero byte to false
+    let sx =
+      if isBoolType(s.typ):
+        g.toBoolVal(g.genNode(s, true).v, s.typ)
+      else:
+        g.genNode(s, true).v
 
-    let res = g.localAlloca(g.primitives[tyBool], g.nn("inset.res", n))
-    discard g.b.buildStore(g.nb[false], res)
+    let res = g.localAlloca(g.int1Ty, g.nn("inset.res", n))
+    discard g.buildStore(g.constInt1(false), res)
 
     let strue = g.b.appendBasicBlockInContext(g.lc, g.nn("inset.true", n))
 
@@ -8410,11 +8777,11 @@ proc genMagicInSet(g: LLGen, n: PNode): LLValue =
     discard g.b.buildBr(send)
 
     g.b.positionBuilderAtEnd(strue)
-    discard g.b.buildStore(g.nb[true], res)
+    discard g.buildStore(g.constInt1(true), res)
     discard g.b.buildBr(send)
 
     g.b.positionAndMoveToEnd(send)
-    return LLValue(v: g.b.buildLoad2(res.getAllocatedType(), res))
+    return LLValue(v: g.buildLoad2(g.int1Ty, res))
 
   let
     typ = skipTypes(n[1].typ, abstractVar)
@@ -8432,14 +8799,14 @@ proc genMagicInSet(g: LLGen, n: PNode): LLValue =
           ax = g.genNode(n[1], false).v
           bx = g.genNode(n[2], true).v
           (gep, mask) = g.buildSetGEPMask(ty, ax, g.setElemIndex(typ, bx))
-          a = g.b.buildLoad2(ty.getElementType(), gep)
+          a = g.buildLoad2(ty.getElementType(), gep)
         g.b.buildAnd(a, mask, g.nn("inset.masked", n))
 
     v = g.b.buildICmp(
       llvm.IntNE, masked, masked.typeOfX().constNull(), g.nn("inset.result", n)
     )
 
-  LLValue(v: g.buildI8(v))
+  LLValue(v: v)
 
 proc genMagicRepr(g: LLGen, n: PNode): LLValue =
   let t = skipTypes(n[1].typ, abstractVarRange)
@@ -8470,8 +8837,8 @@ proc genMagicRepr(g: LLGen, n: PNode): LLValue =
     of tyOpenArray, tyVarargs:
       let
         ax = g.buildLoadVar(n[1].typ, g.genNode(n[1], false).v)
-        data = g.b.buildLoad2(g.ptrTy, g.buildOpenArrayDataGEP(ax))
-        len = g.b.buildLoad2(g.intTy, g.buildOpenArrayLenGEP(ax))
+        data = g.buildLoad2(g.ptrTy, g.buildOpenArrayDataGEP(ax))
+        len = g.buildLoad2(g.intTy, g.buildOpenArrayLenGEP(ax))
       g.callCompilerProc("reprOpenArray", [data, len, g.genTypeInfoV1(t.elemType)])
     of tyCString, tyArray, tyUncheckedArray, tyRef, tyPtr, tyPointer, tyNil, tySequence:
       let ax = g.genNode(
@@ -8522,9 +8889,8 @@ proc genMagicSetLengthSeq(g: LLGen, n: PNode, noinit = false) =
       if optSeqDestructors in g.config.globalOptions:
         ax.v
       else:
-        g.b.buildLoad2(ty, ax.v)
-    trivial =
-      g.constInt8(int8(not (containsGarbageCollectedRef(typ) or hasDestructor(typ))))
+        g.buildLoad2(ty, ax.v)
+    trivial = g.constInt1(not (containsGarbageCollectedRef(typ) or hasDestructor(typ)))
     name = if noinit: "setLengthSeqUninit" else: "setLengthSeqV2"
     x = g.callCompilerProc(name, [a, g.genTypeInfoV1(typ), bx, trivial])
 
@@ -8542,7 +8908,7 @@ proc genMagicSwap(g: LLGen, n: PNode) =
     ax = g.genNode(n[1], false)
     bx = g.genNode(n[2], false)
     lx = g.loadAssignment(n[1].typ)
-    ty = g.llType(n[1].typ)
+    ty = g.llStorageType(n[1].typ)
     tmpx = LLValue(
       v: g.localAlloca(n[1].typ, g.nn("swap.tmp", n), init = true), storage: OnStack
     )
@@ -8562,16 +8928,16 @@ proc genMagicMove(g: LLGen, n: PNode, load: bool): LLValue =
     ax = g.genNode(n[1], false)
     typ = n[1].typ
     lx = g.loadAssignment(typ)
-    ty = g.llType(typ)
+    ty = g.llStorageType(typ)
 
   if n.len == 4:
     let
       axp = g.b.buildInboundsGEP2(ty, ax, [g.gep0, g.gep1], g.nn("move.a", n))
-      ap = g.b.buildLoad2(g.ptrTy, axp.v)
+      ap = g.buildLoad2(g.ptrTy, axp.v)
 
       src = g.genNode(n[2], false)
       srcp = g.b.buildInboundsGEP2(ty, src, [g.gep0, g.gep1], g.nn("move.b", n))
-      sp = g.b.buildLoad2(g.ptrTy, srcp.v)
+      sp = g.buildLoad2(g.ptrTy, srcp.v)
 
       cmp = g.b.buildICmp(llvm.IntEQ, ap, sp, g.nn("cmp", n))
       moveit = g.b.appendBasicBlockInContext(g.lc, g.nn("move.do", n))
@@ -8587,8 +8953,8 @@ proc genMagicMove(g: LLGen, n: PNode, load: bool): LLValue =
 
     g.b.positionBuilderAtEnd(done)
 
-    let srcl = g.b.buildLoad2(ty, src.v)
-    discard g.b.buildStore(srcl, ax.v)
+    let srcl = g.buildLoad2(ty, src.v)
+    discard g.buildStore(srcl, ax.v)
     LLValue() # TODO ?
   else:
     let tmpx = LLValue(
@@ -8608,7 +8974,7 @@ proc genMagicMove(g: LLGen, n: PNode, load: bool): LLValue =
           fty = f.globalGetValueType()
         case skipTypes(n[1].skipAddr.typ, abstractVar + {tyStatic}).kind
         of tyOpenArray, tyVarargs:
-          let oa = g.b.buildLoad2(g.llOpenArrayType(), ax.v)
+          let oa = g.buildLoad2(g.llOpenArrayType(), ax.v)
           discard g.buildCall2(
             fty,
             f,
@@ -8654,7 +9020,7 @@ proc genMagicDestroy(g: LLGen, n: PNode) =
       g.withNotNil(payload.v):
         # if $1.p->cap & NIM_STRLIT_FLAG
         let
-          cap = g.b.buildLoad2(g.intTy, payload.v, g.nn("cap", a))
+          cap = g.buildLoad2(g.intTy, payload.v, g.nn("cap", a))
           strlit = g.b.buildAnd(cap, g.constNimInt(g.strLitFlag), g.nn("sl", a))
           cond = g.b.buildICmp(llvm.IntNE, strlit, g.intTy.constNull(), g.nn("cond", a))
           islit = g.b.appendBasicBlockInContext(g.lc, g.nn("islit", a))
@@ -8669,7 +9035,7 @@ proc genMagicDestroy(g: LLGen, n: PNode) =
             discard g.callCompilerProc("dealloc", [payload.v])
         else:
           let
-            elemTy = g.llType(t.elementType)
+            elemTy = g.llStorageType(t.elementType)
             align = g.constNimInt(g.getBestAlign(t.elementType, elemTy))
           discard g.callCompilerProc("alignedDealloc", [payload.v, align])
         discard g.b.buildBr(done)
@@ -8693,7 +9059,7 @@ proc genMagicWasMoved(g: LLGen, n: PNode) =
 proc genMagicDefault(g: LLGen, n: PNode, load: bool): LLValue =
   let
     typ = n.typ.skipTypes(abstractInst)
-    ty = g.llType(typ)
+    ty = g.llStorageType(typ)
 
   if typ.kind != tyObject or typ.isObjLackingTypeField():
     if typ.kind == tyArray or not load:
@@ -8724,7 +9090,7 @@ proc genMagicIsNil(g: LLGen, n: PNode): LLValue =
       )
     else:
       g.b.buildICmp(llvm.IntEQ, ax.v, ax.v.typeOfX().constNull(), g.nn("isnil", n))
-  LLValue(v: g.buildI8(v))
+  LLValue(v: v)
 
 proc genMagicArrToSeq(g: LLGen, n: PNode): LLValue =
   if n[1].kind == nkBracket:
@@ -8737,7 +9103,7 @@ proc genMagicArrToSeq(g: LLGen, n: PNode): LLValue =
     tmp = LLValue(v: g.localAlloca(n.typ, g.nn("arrtoseq", n)), storage: OnStack)
     l = g.config.lengthOrd(skipTypes(n[1].typ, abstractInst))
     elemTyp = n[1].typ.skipTypes(abstractInst).elemType()
-    elemTy = g.llType(elemTyp)
+    elemTy = g.llStorageType(elemTyp)
     lx = g.loadAssignment(elemTyp)
 
   if optSeqDestructors in g.config.globalOptions:
@@ -8751,8 +9117,8 @@ proc genMagicArrToSeq(g: LLGen, n: PNode): LLValue =
         g.constNimInt(g.getBestAlign(elemTyp, elemTy)),
       ],
     )
-    discard g.b.buildStore(g.constNimInt(l), tmp.v)
-    discard g.b.buildStore(
+    discard g.buildStore(g.constNimInt(l), tmp.v)
+    discard g.buildStore(
       s, g.b.buildInboundsGEP2(ty, tmp.v, [g.gep0, g.gep1], g.nn("payload", n))
     )
   else:
@@ -8770,7 +9136,7 @@ proc genMagicArrToSeq(g: LLGen, n: PNode): LLValue =
       srcg = g.b.buildInboundsGEP2(
         elemTy, src, [g.constGEPIdx(i)], g.nn("arrtoseq.gep" & $i, n)
       )
-    g.genAssignment(tgt, g.maybeLoadValue(elemTy, srcg, lx), elemTyp, {needToCopy})
+    g.genAssignment(tgt, g.maybeLoadValue(elemTyp, srcg, lx), elemTyp, {needToCopy})
 
   tmpl
 
@@ -8806,7 +9172,7 @@ proc genMagicDeepCopy(g: LLGen, n: PNode) =
 
     if size <= 8:
       let bx = g.genNode(n[2], true).v
-      discard g.b.buildStore(bx, ax)
+      discard g.buildStore(bx, ax)
     else:
       let bx = g.genNode(n[2], false).v
       g.callMemcpy(ax, bx, g.constStoreSize(ax.typeOfX().getElementType()))
@@ -8820,7 +9186,7 @@ proc genMagicDeepCopy(g: LLGen, n: PNode) =
       tyVar,
       tyLent:
     let bx = g.genNode(n[2], true).v
-    discard g.b.buildStore(bx, ax)
+    discard g.buildStore(ty, bx, ax)
   else:
     g.config.internalError(n.info, "genDeepCopy: " & $ty.kind)
 
@@ -8837,7 +9203,7 @@ proc genMagicGetTypeInfoV2(g: LLGen, n: PNode): LLValue =
       else:
         let ax = g.genNode(n[1], false)
 
-        g.b.buildLoad2(g.ptrTy, ax.v)
+        g.buildLoad2(g.ptrTy, ax.v)
   LLValue(v: v, storage: OnStatic)
 
 proc genMagicAccessTypeField(g: LLGen, n: PNode, load: bool): LLValue =
@@ -9140,11 +9506,18 @@ proc genNodeSym(g: LLGen, n: PNode, load: bool): LLValue =
         g.symbols[sym.id]
 
     if load and v.v.typeOfX().getTypeKind() == llvm.PointerTypeKind:
-      let tmp = g.buildLoadValue(g.llType(sym.typ), v, g.nn("", n.info))
-      if sfVolatile in sym.flags:
-        # TODO writes...
-        tmp.v.setVolatile(llvm.True)
-      tmp
+      if sfVolatile in sym.flags and isBoolType(sym.typ):
+        # Volatile belongs on the storage-form (i8) load itself
+        let ld = g.buildLoad2(sym.typ, v.v, g.nn("", n.info))
+        ld.setVolatile(llvm.True)
+        LLValue(v: ld, lode: v.lode, storage: v.storage)
+      else:
+        # Load in storage form (bool: i8); value uses narrow on demand
+        let tmp = g.buildLoadValue(sym.typ, v, g.nn("", n.info))
+        if sfVolatile in sym.flags:
+          # TODO writes...
+          tmp.v.setVolatile(llvm.True)
+        tmp
     else:
       v
   of skParam:
@@ -9156,7 +9529,7 @@ proc genNodeSym(g: LLGen, n: PNode, load: bool): LLValue =
     if g.llPassAsPtr(sym, g.f.sym.typ[0]):
       v = g.buildLoadValue(g.ptrTy, v)
 
-    g.maybeLoadValue(g.llType(sym.typ), v, load)
+    g.maybeLoadValue(sym.typ, v, load)
   of skType:
     LLValue(v: g.genTypeInfo(sym.typ))
   of skMethod:
@@ -9177,7 +9550,7 @@ proc genNodeSym(g: LLGen, n: PNode, load: bool): LLValue =
   of skConst:
     let
       v = g.genConst(n)
-      ty = g.llType(n.typ)
+      ty = g.llStorageType(n.typ)
 
     g.maybeLoadValue(
       ty, v, load and v.v.typeOfX().getTypeKind() == llvm.PointerTypeKind
@@ -9203,6 +9576,8 @@ proc genNodeIntLit(g: LLGen, n: PNode, load: bool): LLValue =
         llvm.constReal(ty, n.intVal.cdouble)
       else:
         case ty.getIntTypeWidth()
+        of 1:
+          ty.constInt(uint8(n.intVal).culonglong, llvm.False)
         of 8:
           ty.constInt(uint8(n.intVal).culonglong, llvm.False)
         of 16:
@@ -9307,7 +9682,7 @@ proc genNodeVarTuple(g: LLGen, n: PNode) =
       tv = g.b.buildStructGEP2(ty, t, cuint i, g.nn("vartuple.field" & $i, vn))
       lx = g.loadAssignment(vn.typ)
 
-    g.genAssignment(x, g.maybeLoadValue(g.llType(vn.typ), tv, lx), vn.typ, v.assignCopy)
+    g.genAssignment(x, g.maybeLoadValue(vn.typ, tv, lx), vn.typ, v.assignCopy)
 
 proc genNodePar(g: LLGen, n: PNode, load: bool, dest: LLValue): LLValue =
   if n.isDeepConstExprLL() and dest.v == nil and
@@ -9356,9 +9731,9 @@ proc genFieldCheck(g: LLGen, n: PNode, v: LLValue, field: PSym) =
 
     let
       tags = it[2].skipConv.sym
-      tagTy = g.llType(tags.typ)
+      tagTy = g.llStorageType(tags.typ)
       tagGEP = g.toGEP(v.v, g.fieldIndex(typ, tags), g.nn("fchck.tag.gep", tags))
-      tag = g.b.buildLoad2(tagTy, tagGEP)
+      tag = g.buildLoad2(tagTy, tagGEP)
       uTyp = skipTypes(it[1].typ, abstractVar)
       uTy = g.llType(uTyp)
       uSize = getSize(g.config, uTyp)
@@ -9370,7 +9745,7 @@ proc genFieldCheck(g: LLGen, n: PNode, v: LLValue, field: PSym) =
             tmp = g.genNode(it[1], false).v
             gep = g.buildSetGEP(uTy, tmp, tag)
 
-          g.b.buildLoad2(g.int8Ty, gep)
+          g.buildLoad2(g.int8Ty, gep)
       mask = g.buildSetMask(uTy, tag, uSize)
       masked = g.b.buildAnd(u, mask, g.nn("masked", tag))
       cmped = g.b.buildICmp(
@@ -9441,7 +9816,7 @@ proc genNodeObjConstr(g: LLGen, n: PNode, load: bool, dest: LLValue): LLValue =
           # from it). Mirror those two forms.
           let hv =
             if g.loadAssignment(ftyp):
-              g.b.buildLoad2(g.llType(ftyp), tmp)
+              g.buildLoad2(ftyp, tmp)
             else:
               tmp
           hoisted.add LLValue(v: hv, lode: val, storage: OnStack, temp: true)
@@ -9454,7 +9829,7 @@ proc genNodeObjConstr(g: LLGen, n: PNode, load: bool, dest: LLValue): LLValue =
         typ = typ.elementType
         ty = g.llType(typ)
         LLValue(
-          v: g.b.buildLoad2(tmp.v.getAllocatedType(), tmp.v),
+          v: g.buildLoad2(tmp.v.getAllocatedType(), tmp.v),
           lode: tmp.lode,
           storage: OnHeap,
         )
@@ -9493,10 +9868,10 @@ proc genNodeObjConstr(g: LLGen, n: PNode, load: bool, dest: LLValue): LLValue =
 
   if useTmp:
     if load and not isRef:
-      LLValue(v: g.b.buildLoad2(ty, v.v), lode: n, storage: OnStack)
+      LLValue(v: g.buildLoad2(ty, v.v), lode: n, storage: OnStack)
     elif not load and isRef:
       let tmp = g.localAlloca(typ, g.nn("objconstr", n))
-      discard g.b.buildStore(v.v, tmp)
+      discard g.buildStore(v.v, tmp)
       LLValue(v: tmp, storage: OnStack)
     else:
       v
@@ -9520,32 +9895,32 @@ proc genNodeCurly(g: LLGen, n: PNode, load: bool): LLValue =
         withRangeItems(it, typ, s):
           let
             mask = g.buildSetMask(ty, g.setElemIndex(typ, it), size)
-            v = g.b.buildLoad2(ty, tmp)
+            v = g.buildLoad2(ty, tmp)
             masked = g.b.buildOr(v, mask, g.nn("curly.masked", n))
-          discard g.b.buildStore(masked, tmp)
+          discard g.buildStore(masked, tmp)
       else:
         let
           ax = g.genNode(s, true).v
           mask = g.buildSetMask(ty, g.setElemIndex(typ, ax), size)
-          v = g.b.buildLoad2(ty, tmp)
+          v = g.buildLoad2(ty, tmp)
           masked = g.b.buildOr(v, mask, g.nn("curly.masked", n))
-        discard g.b.buildStore(masked, tmp)
+        discard g.buildStore(masked, tmp)
   else:
     for s in n:
       if s.kind == nkRange:
         withRangeItems(it, typ, s):
           let
             (gep, mask) = g.buildSetGEPMask(ty, tmp, g.setElemIndex(typ, it))
-            v = g.b.buildLoad2(ty.getElementType(), gep)
+            v = g.buildLoad2(ty.getElementType(), gep)
             masked = g.b.buildOr(v, mask, g.nn("curly.masked", n))
-          discard g.b.buildStore(masked, gep)
+          discard g.buildStore(masked, gep)
       else:
         let
           ax = g.genNode(s, true).v
           (gep, mask) = g.buildSetGEPMask(ty, tmp, g.setElemIndex(typ, ax))
-          v = g.b.buildLoad2(ty.getElementType(), gep)
+          v = g.buildLoad2(ty.getElementType(), gep)
           masked = g.b.buildOr(v, mask, g.nn("curly.masked", n))
-        discard g.b.buildStore(masked, gep)
+        discard g.buildStore(masked, gep)
 
   LLValue(v: g.maybeLoadValue(ty, tmp, load), lode: n, storage: OnStack)
 
@@ -9592,7 +9967,7 @@ proc genNodeBracket(g: LLGen, n: PNode, load: bool): LLValue =
 
     if optSeqDestructors in g.config.globalOptions:
       let
-        elemTy = g.llType(typ.elemType)
+        elemTy = g.llStorageType(typ.elemType)
         dl = g.m.getModuleDataLayout()
 
       let s = g.callCompilerProc(
@@ -9603,8 +9978,8 @@ proc genNodeBracket(g: LLGen, n: PNode, load: bool): LLValue =
           g.constNimInt(g.getBestAlign(typ.elemType, elemTy)),
         ],
       )
-      discard g.b.buildStore(g.constNimInt(n.len), tmp.v)
-      discard g.b.buildStore(
+      discard g.buildStore(g.constNimInt(n.len), tmp.v)
+      discard g.buildStore(
         s, g.b.buildInboundsGEP2(ty, tmp.v, [g.gep0, g.gep1], g.nn("payload", n))
       )
     else:
@@ -9659,7 +10034,7 @@ proc genNodeBracketExprArray(g: LLGen, n: PNode, load: bool): LLValue =
 
   if ty.getTypeKind() == llvm.ArrayTypeKind:
     g.maybeLoadValue(
-      ty.getElementType(),
+      g.llStorageType(typ.elemType),
       g.b.buildInboundsGEP2(ty, ax, [g.gep0, b], g.nn("bra.arr.geparr", n)),
       load,
     )
@@ -9688,19 +10063,19 @@ proc genNodeBracketExprUncheckedArray(g: LLGen, n: PNode, load: bool): LLValue =
         g.b.buildInboundsGEP2(ty, ax, [g.gep0, b], g.nn("bra.uarr.geparr", n))
       else:
         g.b.buildInboundsGEP2(ty, ax, [b], g.nn("bra.uarr.gesp", n))
-  LLValue(v: g.maybeLoadValue(g.llType(n.typ), gep, load))
+  LLValue(v: g.maybeLoadValue(n.typ, gep, load))
 
 proc genNodeBracketExprOpenArray(g: LLGen, n: PNode, load: bool): LLValue =
   let
     ax = g.buildLoadVar(n[0].typ, g.genNode(n[0], false).v)
-    elemTy = g.llType(n[0].typ.elemType)
-    px = LLValue(v: g.b.buildLoad2(g.ptrTy, g.buildOpenArrayDataGEP(ax)))
+    elemTy = g.llStorageType(n[0].typ.elemType)
+    px = LLValue(v: g.buildLoad2(g.ptrTy, g.buildOpenArrayDataGEP(ax)))
     bx = g.genNode(n[1], true).v
     bi = g.buildNimIntCast(bx, g.isUnsigned(n[1].typ))
 
   if optBoundsCheck in g.f.options:
     let
-      len = g.b.buildLoad2(g.intTy, g.buildOpenArrayLenGEP(ax))
+      len = g.buildLoad2(g.intTy, g.buildOpenArrayLenGEP(ax))
       cond = g.b.buildICmp(llvm.IntUGE, bi, len, "beoa.bounds")
       len2 = g.b.buildSub(len, g.constNimInt(1), "")
     g.callRaise(cond, "raiseIndexError2", [bi, len2])
@@ -9738,7 +10113,7 @@ proc genNodeBracketExprSeq(
       len2 = g.b.buildSub(len, g.constNimInt(1), "")
     g.callRaise(cond, "raiseIndexError2", [bi, len2])
 
-  g.maybeLoadValue(g.llType(n.typ), g.buildNimSeqDataGEP(seqTy, ax, bi), load)
+  g.maybeLoadValue(n.typ, g.buildNimSeqDataGEP(seqTy, ax, bi), load)
 
 proc genNodeBracketExprCString(g: LLGen, n: PNode, load: bool): LLValue =
   let
@@ -9763,7 +10138,7 @@ proc genNodeBracketExprTuple(g: LLGen, n: PNode, load: bool): LLValue =
     bx = g.buildTruncOrExt(bx, llvm.int32TypeInContext(g.lc), g.isUnsigned(n[1].typ))
 
   g.maybeLoadValue(
-    g.llType(n.typ),
+    g.llStorageType(n.typ),
     g.b.buildInBoundsGEP2(ty, ax, [g.gep0, bx], g.nn("bra.tup.gep", n)),
     load,
   )
@@ -9796,7 +10171,7 @@ proc genNodeDotExpr(g: LLGen, n: PNode, load: bool): LLValue =
     typ = skipTypes(n[0].typ, abstractInstOwned + tyUserTypeClasses)
     gep = g.toGEP(v.v, g.fieldIndex(typ, n[1].sym), "dot")
 
-  LLValue(v: g.maybeLoadValue(g.llType(n.typ), gep, load), storage: v.storage)
+  LLValue(v: g.maybeLoadValue(n.typ, gep, load), storage: v.storage)
 
 proc genNodeCheckedField(g: LLGen, n: PNode, load: bool): LLValue =
   if optFieldCheck in g.config.options:
@@ -9806,7 +10181,7 @@ proc genNodeCheckedField(g: LLGen, n: PNode, load: bool): LLValue =
       gep = g.toGEP(v.v, g.fieldIndex(typ, n[0][1].sym), "dot")
 
     g.genFieldCheck(n, v, n[0][1].sym)
-    LLValue(v: g.maybeLoadValue(g.llType(n[0].typ), gep, load), storage: v.storage)
+    LLValue(v: g.maybeLoadValue(n[0].typ, gep, load), storage: v.storage)
   else:
     g.genNode(n[0], load)
 
@@ -9831,7 +10206,7 @@ proc genNodeDeref(g: LLGen, n: PNode, load: bool): LLValue =
   # dereferenced: alias analysis (e.g. the object constructor reverse check,
   # bug #26687) keys off the deref, mirroring the C backend's genDeref which
   # fills the destination with `putIntoDest(p, d, e, ...)`.
-  LLValue(v: g.maybeLoadValue(g.llType(n.typ), v.v, load), lode: n, storage: storage)
+  LLValue(v: g.maybeLoadValue(n.typ, v.v, load), lode: n, storage: storage)
 
 proc genNodeIfExpr(g: LLGen, n: PNode, load: bool): LLValue =
   # Sometimes an nkIfStmt appears in the ast even though it looks more like
@@ -9886,7 +10261,7 @@ proc genNodeIfExpr(g: LLGen, n: PNode, load: bool): LLValue =
 
   g.b.positionAndMoveToEnd(iend)
 
-  g.maybeLoadValue(v.v.getAllocatedType(), v, load)
+  g.maybeLoadValue(typ, v, load)
 
 proc genNodeLambda(g: LLGen, n: PNode): LLValue =
   let sym = n[namePos].sym
@@ -9990,6 +10365,11 @@ proc genNodeCast(g: LLGen, n: PNode, load: bool): LLValue =
       nx =
         if vt == nt:
           v
+        elif ntyp.kind == tyBool and vtk == llvm.IntegerTypeKind:
+          # cast to bool tests nonzero, it is not a truncation to the low bit
+          g.b.buildICmp(llvm.IntNE, v, v.typeOfX().constNull(), g.nn("cast.bool", n))
+        elif ntyp.kind == tyBool and vtk in llvm.HalfTypeKind .. llvm.PPC_FP128TypeKind:
+          g.b.buildFCmp(llvm.RealUNE, v, v.typeOfX().constNull(), g.nn("cast.bool", n))
         elif vtk == llvm.PointerTypeKind and ntk == llvm.IntegerTypeKind:
           g.b.buildPtrToInt(v, nt, g.nn("cast.pi", n))
         elif vtk == llvm.IntegerTypeKind and ntk == llvm.PointerTypeKind:
@@ -10007,8 +10387,13 @@ proc genNodeCast(g: LLGen, n: PNode, load: bool): LLValue =
             nx = g.localAlloca(n.typ, g.nn("cast.nx", n))
           # v is a loaded value or pointer depending on load parameter
           if load:
-            # v is a loaded value - store it into temp
-            discard g.b.buildStore(v, nx)
+            # v is a loaded value - store it into temp. Deliberately the
+            # untyped store: this branch is a bit reinterpret (e.g.
+            # double -> uint64), and with opaque pointers storing the
+            # value through the temp alloca and loading it back as the
+            # destination type reinterprets the bits. A typed store's
+            # preCast would convert numerically instead (fptoui etc.).
+            discard g.buildStore(v, nx)
           else:
             # v is a pointer to the source - use memcpy
             g.callMemcpy(nx, v, g.constNimInt(vsize.int))
@@ -10027,7 +10412,7 @@ proc genNodeCast(g: LLGen, n: PNode, load: bool): LLValue =
             discard
               g.b.buildMemSet(offsetAddr, g.constInt8(0), g.constNimInt(extraSize), 1)
 
-          g.maybeLoadValue(nt, nx, load)
+          g.maybeLoadValue(n.typ, nx, load)
 
     LLValue(v: nx, lode: n[1])
 
@@ -10082,7 +10467,7 @@ proc genNodeChckRange(g: LLGen, n: PNode, load: bool): LLValue =
     dest = skipTypes(n.typ, abstractVar)
     axl =
       if not load:
-        g.buildLoadValue(g.llType(n0t), ax).v
+        g.buildLoadValue(n0t, ax).v
       else:
         ax.v
 
@@ -10143,14 +10528,19 @@ proc genNodeChckRange(g: LLGen, n: PNode, load: bool): LLValue =
   if destTy == ax.v.typeOfX():
     ax
   else:
-    let conv = g.buildTruncOrExt(axl, destTy, g.isUnsigned(n0t))
+    # A bool target is a truthiness test, not a low-bit truncation
+    let conv =
+      if isBoolType(dest):
+        g.buildI1(axl)
+      else:
+        g.buildTruncOrExt(axl, destTy, g.isUnsigned(n0t))
     if load:
       LLValue(v: conv, lode: ax.lode, storage: OnStack)
     else:
       let res = LLValue(
         v: g.localAlloca(dest, g.nn("chck.res", n)), lode: ax.lode, storage: OnStack
       )
-      discard g.b.buildStore(conv, res.v)
+      discard g.buildStore(dest, conv, res.v)
       res
 
 proc genNodeStringToCString(g: LLGen, n: PNode): LLValue =
@@ -10328,10 +10718,14 @@ proc genNodeCaseStmt(g: LLGen, n: PNode, load: bool): LLValue =
           let
             bx = g.genNode(cond.sons[0], true).v
             cx = g.genNode(cond.sons[1], true).v
+            # Normalise bounds to ax's width, as the non-range branch
+            # below does (ax may be a lazy i8 bool load, bounds i1)
+            b = g.buildTruncOrExt(bx, ax.typeOfX(), cond.sons[0].typ)
+            c = g.buildTruncOrExt(cx, ax.typeOfX(), cond.sons[1].typ)
             ub = if u: llvm.IntUGE else: llvm.IntSGE
-            cmpb = g.b.buildICmp(ub, ax, bx, g.nn("case.cmpb", n))
+            cmpb = g.b.buildICmp(ub, ax, b, g.nn("case.cmpb", n))
             uc = if u: llvm.IntULE else: llvm.IntSLE
-            cmpc = g.b.buildICmp(uc, ax, cx, g.nn("case.cmpc", n))
+            cmpc = g.b.buildICmp(uc, ax, c, g.nn("case.cmpc", n))
             cmp = g.buildI1(g.b.buildAnd(cmpb, cmpc, g.nn("case.cmp", n)))
 
           let casenext =
@@ -10389,8 +10783,7 @@ proc genNodeCaseStmt(g: LLGen, n: PNode, load: bool): LLValue =
     )
 
   if not typ.isEmptyType():
-    result =
-      g.maybeLoadValue(result.v.getAllocatedType(), result, load and result.v != nil)
+    result = g.maybeLoadValue(typ, result, load and result.v != nil)
 
 proc genNodeConstDef(g: LLGen, n: PNode) =
   # we emit these on demand!
@@ -10612,10 +11005,10 @@ proc genLandingPad(
       g.f.landingRes = g.localAlloca(landing.typeOfX, g.nn("landingRes"))
       g.f.resumeBlock = g.b.appendBasicBlockInContext(g.lc, g.nn("eh.resume"))
       g.withBlock(g.f.resumeBlock):
-        let land = g.b.buildLoad2(g.f.landingRes.getAllocatedType(), g.f.landingRes)
+        let land = g.buildLoad2(g.f.landingRes.getAllocatedType(), g.f.landingRes)
         discard g.b.buildResume(land)
 
-    discard g.b.buildStore(landing, g.f.landingRes)
+    discard g.buildStore(landing, g.f.landingRes)
 
     if inExc:
       g.endCatch()
@@ -10635,8 +11028,7 @@ proc genNodeTryStmtWasm(g: LLGen, n: PNode, load: bool): LLValue =
   let savedPad = g.f.funcletPad
 
   if not typ.isEmptyType():
-    result =
-      LLValue(v: g.localAlloca(g.llType(typ), g.nn("try.res", n)), storage: OnStack)
+    result = LLValue(v: g.localAlloca(typ, g.nn("try.res", n)), storage: OnStack)
     g.buildStoreNull(result.v.getAllocatedType(), result.v)
     g.genObjectInit(typ, result.v)
 
@@ -10799,7 +11191,10 @@ proc genNodeTryStmtWasm(g: LLGen, n: PNode, load: bool): LLValue =
         let
           eti = g.genTypeInfo(etyp)
           m = g.callCompilerProc("nlvmCanCatch", [exn, eti])
-          mb = g.b.buildICmp(llvm.IntNE, m, g.constInt8(0), g.nn("try.match", n))
+          # nlvmCanCatch returns a bool (i1); compare against a zero of
+          # m's own type, not an i8 constant
+          mb =
+            g.b.buildICmp(llvm.IntNE, m, m.typeOfX().constNull(), g.nn("try.match", n))
           handler = g.b.appendBasicBlockInContext(g.lc, g.nn("try.handler", n))
           ne = g.b.appendBasicBlockInContext(g.lc, g.nn("try.ne", n))
 
@@ -10904,7 +11299,7 @@ proc genNodeTryStmt(g: LLGen, n: PNode, load: bool): LLValue =
   g.b.positionAndMoveToEnd(cmps)
 
   let
-    land = g.b.buildLoad2(g.f.landingRes.getAllocatedType(), g.f.landingRes)
+    land = g.buildLoad2(g.f.landingRes.getAllocatedType(), g.f.landingRes)
     landedPtr = g.b.buildExtractValue(land, 0, g.nn("landedptr", n))
     landedTypeId = g.b.buildExtractValue(land, 1, g.nn("landedti", n))
 
@@ -11012,8 +11407,7 @@ proc genNodeTryStmt(g: LLGen, n: PNode, load: bool): LLValue =
     g.b.positionAndMoveToEnd(tryEnd)
 
   if not typ.isEmptyType():
-    result =
-      g.maybeLoadValue(result.v.getAllocatedType(), result, load and result.v != nil)
+    result = g.maybeLoadValue(typ, result, load and result.v != nil)
 
 # Tells whether `node` is reachable from `ancestor` - used to detect a `raise`
 # that is already inside a finally block we are about to generate (#26189).
@@ -11248,8 +11642,8 @@ proc genNodeClosure(g: LLGen, n: PNode, load: bool): LLValue =
     ty = g.llType(n.typ)
     v = g.localAlloca(n.typ, g.nn("clox.res", n))
 
-  discard g.b.buildStore(ax, g.b.buildStructGEP2(ty, v, 0, g.nn("ClP_0", n)))
-  discard g.b.buildStore(bx, g.b.buildStructGEP2(ty, v, 1, g.nn("ClE_0", n)))
+  discard g.buildStore(ax, g.b.buildStructGEP2(ty, v, 0, g.nn("ClP_0", n)))
+  discard g.buildStore(bx, g.b.buildStructGEP2(ty, v, 1, g.nn("ClE_0", n)))
 
   LLValue(v: g.maybeLoadValue(ty, v, load), storage: OnStack)
 
@@ -11294,10 +11688,10 @@ proc genNodeBreakState(g: LLGen, n: PNode): LLValue =
       let
         ax = g.genNode(n[0], false).v
         ag = g.buildClosureEnvGEP(ax)
-        al = g.b.buildLoad2(g.ptrTy, ag)
+        al = g.buildLoad2(g.ptrTy, ag)
       g.b.buildInboundsGEP2(g.intTy, al, [g.gep1], g.nn("state.break.cnt", n))
 
-  let s = g.b.buildLoad2(g.intTy, a)
+  let s = g.buildLoad2(g.intTy, a)
   LLValue(v: g.b.buildICmp(llvm.IntSLT, s, g.ni0, g.nn("state.break.cmp", n)))
 
 proc genNodeTupleConstr(g: LLGen, n: PNode, load: bool, dest: LLValue): LLValue =
@@ -11531,7 +11925,8 @@ proc newLLGen(
     proc s(t: TTypeKind, v: llvm.TypeRef) =
       g.primitives[t] = v
 
-    s(tyBool, llvm.int8TypeInContext(lc)) # needs 8 bits for atomics to work...
+    # Storage type for bool (i8): values are i1, see llType/llStorageType
+    s(tyBool, llvm.int8TypeInContext(lc))
     s(tyChar, charType)
     s(tyNil, g.ptrTy)
     s(tyNone, g.ptrTy) # found in `func f(s: openArray, ...)`
@@ -11557,6 +11952,8 @@ proc newLLGen(
   g.gep0 = g.constGEPIdx(0)
   g.gep1 = g.constGEPIdx(1)
   g.ni0 = g.constNimInt(0)
+  # Byte (storage-form) bool constants, for byte-addressed atomics
+  # only; bool values are i1 (use constInt1).
   g.nb = [
     g.primitives[tyBool].constInt(0, llvm.False),
     g.primitives[tyBool].constInt(1, llvm.False),
@@ -11658,7 +12055,7 @@ proc genLoadLibrary(
   for dlsym in syms:
     let symAddr =
       g.callCompilerProc("nimGetProcAddr", [h, g.constCStringPtr(dlsym.name)])
-    discard g.b.buildStore(symAddr, dlsym.global)
+    discard g.buildStore(symAddr, dlsym.global)
 
 proc genEntryCall(g: LLGen, f: llvm.ValueRef, unwind: llvm.BasicBlockRef) =
   ## Call a module init / user `main` function from the entry point. With a
@@ -11739,8 +12136,8 @@ proc genMain(g: LLGen) =
           let f1 = f0.getNextParam()
           let argc = g.localAlloca(f0.typeOfX(), g.nn("argc"))
           let argv = g.localAlloca(f1.typeOfX(), g.nn("argv"))
-          discard g.b.buildStore(f0, argc)
-          discard g.b.buildStore(f1, argv)
+          discard g.buildStore(f0, argc)
+          discard g.buildStore(f1, argv)
 
           let vd0 = g.d.dIBuilderCreateParameterVariable(
             f.ds,
@@ -11810,13 +12207,13 @@ proc genMain(g: LLGen) =
         if cmdCount != nil:
           cmdCount.setLinkage(llvm.PrivateLinkage)
           cmdCount.setInitializer(cmdCount.globalGetValueType().constNull())
-          discard g.b.buildStore(main.getParam(0), cmdCount)
+          discard g.buildStore(main.getParam(0), cmdCount)
 
         let cmdLine = g.m.getNamedGlobal("cmdLine")
         if cmdLine != nil:
           cmdLine.setLinkage(llvm.PrivateLinkage)
           cmdLine.setInitializer(cmdLine.globalGetValueType().constNull())
-          discard g.b.buildStore(
+          discard g.buildStore(
             g.b.buildBitCast(main.getParam(1), cmdLine.globalGetValueType(), ""),
             cmdLine,
           )
@@ -11861,7 +12258,7 @@ proc genMain(g: LLGen) =
         let ret =
           if pr != nil:
             # Unfortunately, the program result is wrongly declared as an int
-            let prl = g.b.buildLoad2(pr.globalGetValueType(), pr)
+            let prl = g.buildLoad2(pr.globalGetValueType(), pr)
             g.buildTruncOrExt(prl, g.cintTy, true)
           else:
             g.constCInt(0)
@@ -11887,7 +12284,7 @@ proc genMain(g: LLGen) =
             code =
               if pr != nil:
                 g.buildTruncOrExt(
-                  g.b.buildLoad2(pr.globalGetValueType(), pr), codeTy, true
+                  g.buildLoad2(pr.globalGetValueType(), pr), codeTy, true
                 )
               else:
                 codeTy.constInt(0, llvm.False)
@@ -11896,7 +12293,6 @@ proc genMain(g: LLGen) =
           discard g.b.buildUnreachable()
         else:
           discard g.b.buildRetVoid()
-
     if g.d != nil:
       let dl = g.lc.dIBuilderCreateDebugLocation(1, 1, f.ds, nil)
       g.b.setCurrentDebugLocation2(dl)
